@@ -1,14 +1,16 @@
 from django.db import models
 from django.contrib.auth.models import AbstractUser
 import secrets
+import uuid
 from tracking.models import TravelSession as TrackingTravelSession
 
 # ==================== SYSTEM ARCHITECTURE ====================
-# This system is organized into four core modules:
+# This system is organized into five core modules:
 # 1. Student Live Tracking (dynamic GPS stream) - tracking.TravelSession, tracking.LocationHistory
 # 2. Parent Home Location (static reference) - CustomUser.parent_home_latitude/longitude
 # 3. SOS System (event-based emergency lifecycle) - core.SOSAlert with resolution fields
 # 4. Travel History (time-series location logs) - core.LiveLocation (legacy), tracking.LocationHistory
+# 5. Safe Place Management (automatic journey tracking) - core.SafePlace
 # =============================================================
 
 
@@ -49,6 +51,10 @@ class CustomUser(AbstractUser):
     parent_current_longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     parent_last_location_update = models.DateTimeField(null=True, blank=True)
     is_sharing_live_location = models.BooleanField(default=False)
+    
+    # MODULE 5: Privacy and Automatic Journey Controls
+    location_sharing_paused = models.BooleanField(default=False)
+    auto_journey_enabled = models.BooleanField(default=False)
     
     class Meta:
         verbose_name = 'User'
@@ -203,3 +209,89 @@ class SOSAlert(models.Model):
     def __str__(self):
         student_name = self.student.username if self.student else "Unknown"
         return f"SOS Alert from {student_name} at {self.timestamp}"
+
+
+class SafePlace(models.Model):
+    """
+    MODULE 5: Safe Place Management
+    Configured safe zones for automatic journey tracking
+    
+    Ownership:
+    - Belongs to the student (student FK)
+    - Created by a parent (created_by FK)
+    - All linked parents can view
+    - Only linked parents can create/update/delete
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    
+    # Ownership
+    student = models.ForeignKey(
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name='safe_places',
+        limit_choices_to={'role': 'STUDENT'}
+    )
+    created_by = models.ForeignKey(
+        CustomUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_safe_places',
+        limit_choices_to={'role': 'PARENT'}
+    )
+    
+    # Place information
+    name = models.CharField(max_length=100)  # e.g., "Home", "College"
+    address = models.TextField()  # Original human-readable address
+    
+    # Geocoded coordinates
+    latitude = models.DecimalField(max_digits=9, decimal_places=6)
+    longitude = models.DecimalField(max_digits=9, decimal_places=6)
+    
+    # Geocoding metadata
+    geocoding_provider = models.CharField(max_length=50, default='nominatim')
+    geocoding_request_id = models.CharField(max_length=100, null=True, blank=True)
+    geocoded_at = models.DateTimeField(auto_now=True)  # Updated on every successful geocode
+    
+    # Zone configuration
+    radius_meters = models.PositiveIntegerField(default=100, help_text='Radius in meters')
+    entry_threshold_meters = models.PositiveIntegerField(
+        default=100,
+        help_text='Distance from center to consider as entered (hysteresis)'
+    )
+    exit_threshold_meters = models.PositiveIntegerField(
+        default=150,
+        help_text='Distance from center to consider as exited (hysteresis)'
+    )
+    
+    # Status
+    is_active = models.BooleanField(default=True)
+    
+    # Timestamps
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    
+    class Meta:
+        verbose_name = 'Safe Place'
+        verbose_name_plural = 'Safe Places'
+        ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['student', 'name'],
+                name='unique_student_place_name',
+                violation_error_message='A safe place with this name already exists for this student'
+            )
+        ]
+        indexes = [
+            models.Index(fields=['student', 'is_active']),
+            models.Index(fields=['student', 'name']),
+        ]
+    
+    def __str__(self):
+        return f"{self.name} - {self.student.username}"
+    
+    def save(self, *args, **kwargs):
+        # Normalize name: case-insensitive, trimmed
+        if self.name:
+            self.name = self.name.strip().lower()
+        super().save(*args, **kwargs)

@@ -24,6 +24,12 @@ urlpatterns = [
     path('api/sos-alerts/<int:alert_id>/cancel/', views.sos_alert_cancel, name='sos-alert-cancel'),
     path('api/sos-alerts/history/', views.sos_alert_history, name='sos-alert-history'),
 
+    # Safe Place Management APIs
+    path('api/safe-places/', views.safe_place_create, name='safe-place-create'),
+    path('api/safe-places/list/', views.safe_place_list, name='safe-place-list'),
+    path('api/safe-places/<uuid:place_id>/update/', views.safe_place_update, name='safe-place-update'),
+    path('api/safe-places/<uuid:place_id>/delete/', views.safe_place_delete, name='safe-place-delete'),
+
     path('api/parent/monitoring/', views.parent_monitoring, name='parent-monitoring'),
     path('api/parent/link-student/', views.parent_link_student, name='parent-link-student'),
     path('api/parent/home-location/', views.parent_home_location, name='parent-home-location'),

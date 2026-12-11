@@ -1,6 +1,6 @@
 from rest_framework import serializers
 from django.contrib.auth.password_validation import validate_password
-from .models import CustomUser, StudentParentLink, TravelSession, LiveLocation, SOSAlert
+from .models import CustomUser, StudentParentLink, TravelSession, LiveLocation, SOSAlert, SafePlace
 
 
 class CustomUserSerializer(serializers.ModelSerializer):
@@ -106,4 +106,64 @@ class SOSAlertSerializer(serializers.ModelSerializer):
 class LinkStudentSerializer(serializers.Serializer):
     """Parent links a student by ID, email, or invite code."""
     identifier = serializers.CharField(required=True, trim_whitespace=True)
+
+
+class SafePlaceSerializer(serializers.ModelSerializer):
+    """Serializer for SafePlace - full representation"""
+    student_username = serializers.CharField(source='student.username', read_only=True)
+    created_by_username = serializers.CharField(source='created_by.username', read_only=True, allow_null=True)
+    
+    class Meta:
+        model = SafePlace
+        fields = [
+            'id', 'student', 'student_username', 'created_by', 'created_by_username',
+            'name', 'address', 'latitude', 'longitude',
+            'geocoding_provider', 'geocoding_request_id', 'geocoded_at',
+            'radius_meters', 'entry_threshold_meters', 'exit_threshold_meters',
+            'is_active', 'created_at', 'updated_at'
+        ]
+        read_only_fields = [
+            'id', 'student', 'created_by', 'latitude', 'longitude',
+            'geocoding_provider', 'geocoding_request_id', 'geocoded_at',
+            'created_at', 'updated_at'
+        ]
+
+
+class SafePlaceCreateSerializer(serializers.ModelSerializer):
+    """Serializer for creating SafePlace - address-only input"""
+    
+    class Meta:
+        model = SafePlace
+        fields = [
+            'student', 'name', 'address', 'radius_meters'
+        ]
+    
+    def validate_name(self, value):
+        """Normalize name to lowercase for case-insensitive uniqueness"""
+        return value.strip().lower() if value else value
+
+
+class SafePlaceUpdateSerializer(serializers.ModelSerializer):
+    """Serializer for updating SafePlace - partial updates supported"""
+    student_username = serializers.CharField(source='student.username', read_only=True)
+    created_by_username = serializers.CharField(source='created_by.username', read_only=True, allow_null=True)
+    
+    class Meta:
+        model = SafePlace
+        fields = [
+            'id', 'student', 'student_username', 'created_by', 'created_by_username',
+            'name', 'address', 'latitude', 'longitude',
+            'geocoding_provider', 'geocoding_request_id', 'geocoded_at',
+            'radius_meters', 'entry_threshold_meters', 'exit_threshold_meters',
+            'is_active', 'created_at', 'updated_at'
+        ]
+        read_only_fields = [
+            'id', 'student', 'created_by', 'latitude', 'longitude',
+            'geocoding_provider', 'geocoding_request_id', 'geocoded_at',
+            'created_at', 'updated_at'
+        ]
+    
+    def validate_name(self, value):
+        """Normalize name to lowercase for case-insensitive uniqueness"""
+        return value.strip().lower() if value else value
 

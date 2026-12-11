@@ -6,7 +6,7 @@ from django.contrib.auth import authenticate, login as django_login, logout as d
 from django.db.models import Q
 from django.utils import timezone
 from django.views.decorators.csrf import ensure_csrf_cookie
-from .models import CustomUser, SOSAlert, TravelSession as CoreTravelSession, LiveLocation, StudentParentLink
+from .models import CustomUser, SOSAlert, TravelSession as CoreTravelSession, LiveLocation, StudentParentLink, SafePlace
 from tracking.models import TravelSession
 from .serializers import (
     CustomUserSerializer,
@@ -15,14 +15,19 @@ from .serializers import (
     TravelSessionSerializer,
     LiveLocationSerializer,
     LinkStudentSerializer,
+    SafePlaceSerializer,
+    SafePlaceCreateSerializer,
+    SafePlaceUpdateSerializer,
 )
+from .geocoding import forward_geocode, GeocodingError, GeocodingRateLimitError, GeocodingNotFoundError
 
 # ==================== SYSTEM ARCHITECTURE ====================
-# This system is organized into four core modules:
+# This system is organized into five core modules:
 # 1. Student Live Tracking (dynamic GPS stream) - tracking.TravelSession, tracking.LocationHistory
 # 2. Parent Home Location (static reference) - CustomUser.parent_home_latitude/longitude
 # 3. SOS System (event-based emergency lifecycle) - core.SOSAlert with resolution fields
 # 4. Travel History (time-series location logs) - core.LiveLocation (legacy), tracking.LocationHistory
+# 5. Safe Place Management (automatic journey tracking) - core.SafePlace
 # =============================================================
 
 
@@ -858,4 +863,261 @@ def admin_overview(request):
         'active_sos_alerts': SOSAlert.objects.filter(is_active=True).count(),
         'student_parent_links': StudentParentLink.objects.count(),
     })
+
+
+# ==================== SAFE PLACE MANAGEMENT APIs ====================
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def safe_place_create(request):
+    """
+    POST: Create a new safe place for a linked student
+    Only parents can create safe places for linked students
+    """
+    if request.user.role != 'PARENT':
+        return Response({
+            'success': False,
+            'message': 'Only parents can create safe places'
+        }, status=status.HTTP_403_FORBIDDEN)
+    
+    serializer = SafePlaceCreateSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response({
+            'success': False,
+            'errors': serializer.errors
+        }, status=status.HTTP_400_BAD_REQUEST)
+    
+    student_data = serializer.validated_data.get('student')
+    
+    # Handle both ID and CustomUser object from serializer
+    if isinstance(student_data, CustomUser):
+        student = student_data
+    else:
+        # Verify student exists
+        try:
+            student = CustomUser.objects.get(id=student_data, role='STUDENT')
+        except CustomUser.DoesNotExist:
+            return Response({
+                'success': False,
+                'message': 'Student not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+    
+    # Verify parent is linked to student
+    if not StudentParentLink.objects.filter(
+        parent=request.user,
+        student=student
+    ).exists():
+        return Response({
+            'success': False,
+            'message': 'You are not linked to this student'
+        }, status=status.HTTP_403_FORBIDDEN)
+    
+    # Phase 2: Geocoding implementation
+    address = serializer.validated_data.get('address')
+    name = serializer.validated_data.get('name')
+    radius_meters = serializer.validated_data.get('radius_meters', 100)
+    
+    try:
+        geocoded = forward_geocode(address, user_id=request.user.id)
+    except GeocodingRateLimitError:
+        return Response({
+            'success': False,
+            'message': 'Geocoding rate limit exceeded. Please wait before trying again.'
+        }, status=status.HTTP_429_TOO_MANY_REQUESTS)
+    except GeocodingNotFoundError:
+        return Response({
+            'success': False,
+            'message': f'Address not found: {address}. Please check the address and try again.'
+        }, status=status.HTTP_400_BAD_REQUEST)
+    except GeocodingError as e:
+        return Response({
+            'success': False,
+            'message': f'Geocoding failed: {str(e)}'
+        }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    
+    # Create safe place with geocoded coordinates
+    safe_place = SafePlace.objects.create(
+        student=student,
+        created_by=request.user,
+        name=name,
+        address=address,
+        latitude=geocoded['latitude'],
+        longitude=geocoded['longitude'],
+        radius_meters=radius_meters,
+        geocoding_provider=geocoded['provider'],
+        geocoding_request_id=None,  # Nominatim doesn't provide request IDs
+    )
+    
+    response_serializer = SafePlaceSerializer(safe_place)
+    return Response({
+        'success': True,
+        'message': 'Safe place created successfully',
+        'data': response_serializer.data
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def safe_place_list(request):
+    """
+    GET: List safe places
+    Parents: list places for linked students (filtered by student_id query param)
+    Students: list only their own places
+    """
+    student_id = request.query_params.get('student_id')
+    
+    if request.user.role == 'STUDENT':
+        # Students can only view their own places
+        if student_id and int(student_id) != request.user.id:
+            return Response({
+                'success': False,
+                'message': 'Students can only view their own safe places'
+            }, status=status.HTTP_403_FORBIDDEN)
+        places = SafePlace.objects.filter(student=request.user, is_active=True)
+    elif request.user.role == 'PARENT':
+        # Parents can view places for linked students
+        if student_id:
+            # Verify parent is linked to this student
+            if not StudentParentLink.objects.filter(
+                parent=request.user,
+                student_id=student_id
+            ).exists():
+                return Response({
+                    'success': False,
+                    'message': 'You are not linked to this student'
+                }, status=status.HTTP_403_FORBIDDEN)
+            places = SafePlace.objects.filter(student_id=student_id, is_active=True)
+        else:
+            # List places for all linked students
+            student_ids = StudentParentLink.objects.filter(
+                parent=request.user
+            ).values_list('student_id', flat=True)
+            places = SafePlace.objects.filter(student_id__in=student_ids, is_active=True)
+    else:
+        return Response({
+            'success': False,
+            'message': 'Access denied'
+        }, status=status.HTTP_403_FORBIDDEN)
+    
+    serializer = SafePlaceSerializer(places, many=True)
+    return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+@api_view(['PUT', 'PATCH'])
+@permission_classes([IsAuthenticated])
+def safe_place_update(request, place_id):
+    """
+    PUT/PATCH: Update a safe place
+    Only parents can update safe places for linked students
+    """
+    if request.user.role != 'PARENT':
+        return Response({
+            'success': False,
+            'message': 'Only parents can update safe places'
+        }, status=status.HTTP_403_FORBIDDEN)
+    
+    try:
+        place = SafePlace.objects.get(id=place_id)
+    except SafePlace.DoesNotExist:
+        return Response({
+            'success': False,
+            'message': 'Safe place not found'
+        }, status=status.HTTP_404_NOT_FOUND)
+    
+    # Verify parent is linked to the student
+    if not StudentParentLink.objects.filter(
+        parent=request.user,
+        student=place.student
+    ).exists():
+        return Response({
+            'success': False,
+            'message': 'You are not linked to this student'
+        }, status=status.HTTP_403_FORBIDDEN)
+    
+    # Phase 2: Geocoding implementation for address updates
+    # If address is being updated, geocode it
+    new_address = request.data.get('address')
+    if new_address:
+        try:
+            geocoded = forward_geocode(new_address, user_id=request.user.id)
+            # Update the place instance directly with geocoded coordinates
+            place.latitude = geocoded['latitude']
+            place.longitude = geocoded['longitude']
+            place.geocoding_provider = geocoded['provider']
+            place.geocoding_request_id = None
+            place.save(update_fields=['latitude', 'longitude', 'geocoding_provider', 'geocoding_request_id'])
+        except GeocodingRateLimitError:
+            return Response({
+                'success': False,
+                'message': 'Geocoding rate limit exceeded. Please wait before trying again.'
+            }, status=status.HTTP_429_TOO_MANY_REQUESTS)
+        except GeocodingNotFoundError:
+            return Response({
+                'success': False,
+                'message': f'Address not found: {new_address}. Please check the address and try again.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        except GeocodingError as e:
+            return Response({
+                'success': False,
+                'message': f'Geocoding failed: {str(e)}'
+            }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    
+    # Use partial=True for both PUT and PATCH to allow partial updates
+    serializer = SafePlaceUpdateSerializer(
+        place,
+        data=request.data,
+        partial=True
+    )
+    
+    if not serializer.is_valid():
+        return Response({
+            'success': False,
+            'errors': serializer.errors
+        }, status=status.HTTP_400_BAD_REQUEST)
+    
+    serializer.save()
+    response_serializer = SafePlaceSerializer(place)
+    return Response({
+        'success': True,
+        'message': 'Safe place updated successfully',
+        'data': response_serializer.data
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['DELETE'])
+@permission_classes([IsAuthenticated])
+def safe_place_delete(request, place_id):
+    """
+    DELETE: Delete a safe place
+    Only parents can delete safe places for linked students
+    """
+    if request.user.role != 'PARENT':
+        return Response({
+            'success': False,
+            'message': 'Only parents can delete safe places'
+        }, status=status.HTTP_403_FORBIDDEN)
+    
+    try:
+        place = SafePlace.objects.get(id=place_id)
+    except SafePlace.DoesNotExist:
+        return Response({
+            'success': False,
+            'message': 'Safe place not found'
+        }, status=status.HTTP_404_NOT_FOUND)
+    
+    # Verify parent is linked to the student
+    if not StudentParentLink.objects.filter(
+        parent=request.user,
+        student=place.student
+    ).exists():
+        return Response({
+            'success': False,
+            'message': 'You are not linked to this student'
+        }, status=status.HTTP_403_FORBIDDEN)
+    
+    place.delete()
+    return Response({
+        'success': True,
+        'message': 'Safe place deleted successfully'
+    }, status=status.HTTP_200_OK)
 
