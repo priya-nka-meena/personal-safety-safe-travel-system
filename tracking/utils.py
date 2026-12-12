@@ -172,8 +172,29 @@ def is_session_expired(session, timeout_minutes=2):
     if session.status != 'ACTIVE':
         return False
     
+    # Skip expiration for automatic sessions (Phase 4)
+    if session.creation_mode == 'AUTOMATIC':
+        return False
+    
     threshold = timezone.now() - timedelta(minutes=timeout_minutes)
     return session.last_update_at < threshold
+
+
+def is_automatic_session_stale(session, hours=24):
+    """
+    Check if an automatic session has exceeded the hard time limit.
+    
+    Args:
+        session: TravelSession instance
+        hours: Hours after which an automatic session is considered stale
+    
+    Returns:
+        Boolean indicating if the automatic session is stale
+    """
+    if session.creation_mode != 'AUTOMATIC' or session.status != 'ACTIVE':
+        return False
+    threshold = timezone.now() - timedelta(hours=hours)
+    return session.started_at < threshold
 
 
 def mark_session_expired(session):
@@ -208,7 +229,7 @@ def detect_zone_state(student, latitude, longitude, accuracy_meters, capture_tim
     Returns:
         dict: Current zone state or None if zone detection skipped
     """
-    from .models import StudentZoneState, ZoneTransitionEvent, StudentLatestLocation
+    from .models import StudentZoneState, ZoneTransitionEvent, StudentLatestLocation, TravelSession, LocationHistory
     from core.models import SafePlace
     
     # Privacy check: if auto_journey_enabled is False, skip zone detection
@@ -371,8 +392,9 @@ def detect_zone_state(student, latitude, longitude, accuracy_meters, capture_tim
                     # For exit, use previous place; for entry, use candidate place
                     event_place = zone_state.current_safe_place if transition_type == 'EXIT' else candidate_place
                     
+                    transition_event = None
                     if event_place:
-                        ZoneTransitionEvent.objects.create(
+                        transition_event = ZoneTransitionEvent.objects.create(
                             student=student,
                             transition_type=transition_type,
                             safe_place=event_place,
@@ -397,6 +419,64 @@ def detect_zone_state(student, latitude, longitude, accuracy_meters, capture_tim
                     zone_state.candidate_status = None
                     zone_state.confirmation_count = 0
                     zone_state.first_confirmation_time = None
+                    
+                    # Phase 4: Automatic journey lifecycle management
+                    # Use nested transaction/savepoint for session creation to handle IntegrityError
+                    try:
+                        with transaction.atomic():
+                            if transition_type == 'EXIT':
+                                # Automatic journey start on confirmed EXIT
+                                # Check if student has any active session (manual or automatic)
+                                has_active_session = TravelSession.objects.filter(
+                                    student=student,
+                                    status='ACTIVE'
+                                ).exists()
+                                
+                                if not has_active_session:
+                                    # Create automatic journey
+                                    auto_session = TravelSession.objects.create(
+                                        student=student,
+                                        parent=None,
+                                        status='ACTIVE',
+                                        creation_mode='AUTOMATIC',
+                                        start_latitude=latitude,
+                                        start_longitude=longitude,
+                                        start_location_name=event_place.name if event_place else None
+                                    )
+                                    # Link transition event to session
+                                    if transition_event:
+                                        transition_event.travel_session = auto_session
+                                        transition_event.save()
+                            elif transition_type == 'ENTRY':
+                                # Automatic journey end on confirmed ENTRY
+                                # Find active automatic session
+                                auto_session = TravelSession.objects.filter(
+                                    student=student,
+                                    status='ACTIVE',
+                                    creation_mode='AUTOMATIC'
+                                ).first()
+                                
+                                if auto_session:
+                                    # End the automatic journey
+                                    auto_session.status = 'ENDED'
+                                    auto_session.ended_at = server_time
+                                    auto_session.ended_reason = 'ENTRY'
+                                    auto_session.destination_latitude = latitude
+                                    auto_session.destination_longitude = longitude
+                                    auto_session.destination_location_name = event_place.name if event_place else None
+                                    auto_session.save()
+                                    # Link transition event to session
+                                    if transition_event:
+                                        transition_event.travel_session = auto_session
+                                        transition_event.save()
+                                    # Finalize session summary
+                                    finalize_session_summary(auto_session, force=True)
+                    except Exception as e:
+                        # Log error but don't fail zone transition
+                        # This handles IntegrityError from concurrent session creation
+                        import logging
+                        logger = logging.getLogger(__name__)
+                        logger.warning(f"Automatic journey lifecycle error for student {student.username}: {e}")
         else:
             # New candidate - reset and start fresh
             zone_state.candidate_safe_place = candidate_place
@@ -415,6 +495,42 @@ def detect_zone_state(student, latitude, longitude, accuracy_meters, capture_tim
         'last_zone_entry_time', 'last_zone_exit_time',
     ]
     zone_state.save(update_fields=update_fields)
+    
+    # Phase 4: Update active automatic session with live location
+    # This ensures parents see live location via existing monitoring APIs
+    auto_session = TravelSession.objects.filter(
+        student=student,
+        status='ACTIVE',
+        creation_mode='AUTOMATIC'
+    ).first()
+    
+    if auto_session:
+        auto_session.current_latitude = latitude
+        auto_session.current_longitude = longitude
+        auto_session.last_update_at = server_time
+        auto_session.save(update_fields=['current_latitude', 'current_longitude', 'last_update_at'])
+        
+        # Create LocationHistory record for journey statistics
+        LocationHistory.objects.create(
+            session=auto_session,
+            latitude=latitude,
+            longitude=longitude,
+            accuracy_meters=accuracy_meters
+        )
+    
+    # Phase 4: Lazy cleanup for stale automatic sessions
+    # This provides eventual consistency without requiring external scheduler
+    stale_sessions = TravelSession.objects.filter(
+        student=student,
+        status='ACTIVE',
+        creation_mode='AUTOMATIC'
+    )
+    for stale_session in stale_sessions:
+        if is_automatic_session_stale(stale_session):
+            stale_session.status = 'ENDED'
+            stale_session.ended_at = server_time
+            stale_session.ended_reason = 'TIMEOUT'
+            stale_session.save()
     
     # Store latest location
     StudentLatestLocation.objects.update_or_create(

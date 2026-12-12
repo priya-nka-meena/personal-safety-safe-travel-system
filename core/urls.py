@@ -21,6 +21,9 @@ urlpatterns = [
     # Student Location APIs (Phase 3 - Zone Detection)
     path('api/student/location/update/', views.student_location_update, name='student-location-update'),
     
+    # Student Privacy Settings APIs (Phase 4)
+    path('api/student/settings/privacy/', views.student_privacy_settings, name='student-privacy-settings'),
+    
     # SOS Alert APIs
     path('api/sos-alerts/', views.sos_alert_list_create, name='sos-alert-list-create'),
     path('api/sos-alerts/<int:alert_id>/resolve/', views.sos_alert_resolve, name='sos-alert-resolve'),

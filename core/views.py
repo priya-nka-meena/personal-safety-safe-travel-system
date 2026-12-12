@@ -685,6 +685,75 @@ def student_location_update(request):
     return Response(response_data, status=status.HTTP_200_OK)
 
 
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def student_privacy_settings(request):
+    """
+    POST: Update student privacy settings (Phase 4)
+    Body: { location_sharing_paused?, auto_journey_enabled? }
+    Only students can update their own privacy settings
+    Ends active automatic journey when automatic tracking is disabled
+    """
+    if request.user.role != 'STUDENT':
+        return Response({
+            'success': False,
+            'message': 'Only students can update privacy settings'
+        }, status=status.HTTP_403_FORBIDDEN)
+    
+    from tracking.models import TravelSession
+    
+    # Get current values
+    location_sharing_paused = request.data.get('location_sharing_paused')
+    auto_journey_enabled = request.data.get('auto_journey_enabled')
+    
+    # Validate input types
+    if location_sharing_paused is not None and not isinstance(location_sharing_paused, bool):
+        return Response({
+            'success': False,
+            'message': 'location_sharing_paused must be a boolean'
+        }, status=status.HTTP_400_BAD_REQUEST)
+    
+    if auto_journey_enabled is not None and not isinstance(auto_journey_enabled, bool):
+        return Response({
+            'success': False,
+            'message': 'auto_journey_enabled must be a boolean'
+        }, status=status.HTTP_400_BAD_REQUEST)
+    
+    # Check if automatic tracking is being disabled
+    auto_tracking_disabled = False
+    if auto_journey_enabled is not None and not auto_journey_enabled and request.user.auto_journey_enabled:
+        auto_tracking_disabled = True
+    if location_sharing_paused is not None and location_sharing_paused and not request.user.location_sharing_paused:
+        auto_tracking_disabled = True
+    
+    # Update settings
+    if location_sharing_paused is not None:
+        request.user.location_sharing_paused = location_sharing_paused
+    if auto_journey_enabled is not None:
+        request.user.auto_journey_enabled = auto_journey_enabled
+    request.user.save()
+    
+    # Phase 4: End active automatic journey if automatic tracking is disabled
+    if auto_tracking_disabled:
+        active_auto_session = TravelSession.objects.filter(
+            student=request.user,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC'
+        ).first()
+        
+        if active_auto_session:
+            active_auto_session.status = 'ENDED'
+            active_auto_session.ended_at = timezone.now()
+            active_auto_session.ended_reason = 'PRIVACY_DISABLED'
+            active_auto_session.save()
+    
+    return Response({
+        'success': True,
+        'location_sharing_paused': request.user.location_sharing_paused,
+        'auto_journey_enabled': request.user.auto_journey_enabled,
+    }, status=status.HTTP_200_OK)
+
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def travel_status(request):

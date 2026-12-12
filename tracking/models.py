@@ -21,11 +21,25 @@ class TravelSession(models.Model):
     - Current location updates
     - Session status management (ACTIVE, ENDED, EXPIRED)
     - Parent linkage for monitoring
+    - Creation mode (MANUAL/AUTOMATIC) for Phase 4
     """
     STATUS_CHOICES = [
         ('ACTIVE', 'Active'),
         ('ENDED', 'Ended'),
         ('EXPIRED', 'Expired'),
+    ]
+    
+    CREATION_MODE_CHOICES = [
+        ('MANUAL', 'Manual'),
+        ('AUTOMATIC', 'Automatic'),
+    ]
+    
+    ENDED_REASON_CHOICES = [
+        (None, 'Normal'),
+        ('MANUAL', 'Manual end'),
+        ('ENTRY', 'Safe zone entry'),
+        ('TIMEOUT', 'Stale session timeout'),
+        ('PRIVACY_DISABLED', 'Privacy settings disabled'),
     ]
     
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -44,6 +58,19 @@ class TravelSession(models.Model):
         limit_choices_to={'role': 'PARENT'}
     )
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='ACTIVE')
+    
+    # Phase 4: Creation mode and ending reason
+    creation_mode = models.CharField(
+        max_length=20,
+        choices=CREATION_MODE_CHOICES,
+        default='MANUAL'
+    )
+    ended_reason = models.CharField(
+        max_length=50,
+        null=True,
+        blank=True,
+        choices=ENDED_REASON_CHOICES
+    )
     
     # Start location
     start_latitude = models.DecimalField(max_digits=9, decimal_places=6)
@@ -77,6 +104,13 @@ class TravelSession(models.Model):
         indexes = [
             models.Index(fields=['student', 'status']),
             models.Index(fields=['status', 'last_update_at']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['student'],
+                condition=models.Q(status='ACTIVE'),
+                name='single_active_session_per_student'
+            )
         ]
     
     def __str__(self):

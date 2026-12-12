@@ -25,7 +25,8 @@ class TravelSessionSerializer(serializers.ModelSerializer):
         model = TravelSession
         fields = [
             'id', 'student', 'student_username', 'parent', 'parent_username',
-            'status', 'start_latitude', 'start_longitude',
+            'status', 'creation_mode', 'ended_reason',
+            'start_latitude', 'start_longitude',
             'destination_latitude', 'destination_longitude',
             'current_latitude', 'current_longitude',
             'start_location_name', 'destination_location_name',

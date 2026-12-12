@@ -3,7 +3,7 @@ from django.utils import timezone
 from datetime import datetime, timedelta
 from django.contrib.auth import get_user_model
 from core.models import SafePlace, StudentParentLink
-from tracking.models import StudentZoneState, ZoneTransitionEvent, StudentLatestLocation, TravelSession
+from tracking.models import StudentZoneState, ZoneTransitionEvent, StudentLatestLocation, TravelSession, LocationHistory
 from tracking.utils import detect_zone_state, haversine_distance
 import uuid
 
@@ -706,3 +706,555 @@ class HaversineDistanceTests(TestCase):
         distance = haversine_distance(0, 0, 1, 0)
         self.assertGreater(distance, 100)
         self.assertLess(distance, 120)
+
+
+class AutomaticJourneyTests(TestCase):
+    """Tests for automatic journey lifecycle (Phase 4)"""
+    
+    def setUp(self):
+        self.student = CustomUser.objects.create_user(
+            username='teststudent',
+            email='student@test.com',
+            password='testpass123',
+            role='STUDENT',
+            auto_journey_enabled=True,
+            location_sharing_paused=False
+        )
+        
+        self.parent = CustomUser.objects.create_user(
+            username='testparent',
+            email='parent@test.com',
+            password='testpass123',
+            role='PARENT'
+        )
+        
+        StudentParentLink.objects.create(student=self.student, parent=self.parent)
+        
+        # Create safe place (home) near coordinates
+        self.home_place = SafePlace.objects.create(
+            student=self.student,
+            created_by=self.parent,
+            name='home',
+            address='123 Test Street, New Delhi',
+            latitude=28.6139,
+            longitude=77.2090,
+            radius_meters=100,
+            entry_threshold_meters=100,
+            exit_threshold_meters=150,
+            is_active=True
+        )
+        
+        # Create another safe place (college)
+        self.college_place = SafePlace.objects.create(
+            student=self.student,
+            created_by=self.parent,
+            name='college',
+            address='Test College, New Delhi',
+            latitude=28.6200,
+            longitude=77.2200,
+            radius_meters=100,
+            entry_threshold_meters=100,
+            exit_threshold_meters=150,
+            is_active=True
+        )
+        
+        self.client.login(username='teststudent', password='testpass123')
+    
+    def test_confirmed_exit_starts_automatic_journey(self):
+        """Test that confirmed EXIT starts an automatic journey"""
+        # First, confirm entry to home (to establish zone state)
+        latitude = 28.6139
+        longitude = 77.2090
+        server_time = timezone.now()
+        
+        # Send 2 updates to confirm entry
+        for _ in range(2):
+            detect_zone_state(
+                student=self.student,
+                latitude=latitude,
+                longitude=longitude,
+                accuracy_meters=10,
+                capture_time=server_time,
+                server_time=server_time
+            )
+            server_time += timedelta(seconds=20)
+        
+        # Now move outside exit threshold
+        latitude = 28.6150
+        longitude = 77.2100
+        
+        # Send 2 updates to confirm exit
+        for _ in range(2):
+            detect_zone_state(
+                student=self.student,
+                latitude=latitude,
+                longitude=longitude,
+                accuracy_meters=10,
+                capture_time=server_time,
+                server_time=server_time
+            )
+            server_time += timedelta(seconds=20)
+        
+        # Check that automatic journey was created
+        auto_session = TravelSession.objects.filter(
+            student=self.student,
+            creation_mode='AUTOMATIC',
+            status='ACTIVE'
+        ).first()
+        
+        self.assertIsNotNone(auto_session)
+        self.assertEqual(float(auto_session.start_latitude), 28.6150)
+        self.assertEqual(float(auto_session.start_longitude), 77.2100)
+        self.assertEqual(auto_session.creation_mode, 'AUTOMATIC')
+    
+    def test_confirmed_exit_does_not_start_with_active_session(self):
+        """Test that EXIT does not start journey if active session exists"""
+        # Create an active manual session
+        manual_session = TravelSession.objects.create(
+            student=self.student,
+            parent=self.parent,
+            start_latitude=28.6139,
+            start_longitude=77.2090,
+            status='ACTIVE',
+            creation_mode='MANUAL'
+        )
+        
+        # Confirm exit from home
+        latitude = 28.6150
+        longitude = 77.2100
+        server_time = timezone.now()
+        
+        for _ in range(2):
+            detect_zone_state(
+                student=self.student,
+                latitude=latitude,
+                longitude=longitude,
+                accuracy_meters=10,
+                capture_time=server_time,
+                server_time=server_time
+            )
+            server_time += timedelta(seconds=20)
+        
+        # Check that no new automatic session was created
+        auto_sessions = TravelSession.objects.filter(
+            student=self.student,
+            creation_mode='AUTOMATIC',
+            status='ACTIVE'
+        )
+        
+        self.assertEqual(auto_sessions.count(), 0)
+        # Manual session should still be active
+        manual_session.refresh_from_db()
+        self.assertEqual(manual_session.status, 'ACTIVE')
+    
+    def test_confirmed_entry_ends_automatic_journey(self):
+        """Test that confirmed ENTRY ends an automatic journey"""
+        # First, create an active automatic session
+        auto_session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC',
+            start_latitude=28.6150,
+            start_longitude=77.2100
+        )
+        
+        # Confirm entry into college
+        latitude = 28.6200
+        longitude = 77.2200
+        server_time = timezone.now()
+        
+        for _ in range(2):
+            detect_zone_state(
+                student=self.student,
+                latitude=latitude,
+                longitude=longitude,
+                accuracy_meters=10,
+                capture_time=server_time,
+                server_time=server_time
+            )
+            server_time += timedelta(seconds=20)
+        
+        # Check that automatic session was ended
+        auto_session.refresh_from_db()
+        self.assertEqual(auto_session.status, 'ENDED')
+        self.assertEqual(auto_session.ended_reason, 'ENTRY')
+        self.assertEqual(float(auto_session.destination_latitude), 28.6200)
+        self.assertEqual(float(auto_session.destination_longitude), 77.2200)
+    
+    def test_confirmed_entry_does_not_end_manual_journey(self):
+        """Test that ENTRY does not end manual journey"""
+        # Create an active manual session
+        manual_session = TravelSession.objects.create(
+            student=self.student,
+            parent=self.parent,
+            start_latitude=28.6139,
+            start_longitude=77.2090,
+            status='ACTIVE',
+            creation_mode='MANUAL'
+        )
+        
+        # Confirm entry into college
+        latitude = 28.6200
+        longitude = 77.2200
+        server_time = timezone.now()
+        
+        for _ in range(2):
+            detect_zone_state(
+                student=self.student,
+                latitude=latitude,
+                longitude=longitude,
+                accuracy_meters=10,
+                capture_time=server_time,
+                server_time=server_time
+            )
+            server_time += timedelta(seconds=20)
+        
+        # Manual session should still be active
+        manual_session.refresh_from_db()
+        self.assertEqual(manual_session.status, 'ACTIVE')
+        self.assertIsNone(manual_session.ended_reason)
+    
+    def test_live_location_updates_automatic_session(self):
+        """Test that location updates update automatic session"""
+        # Create active automatic session
+        auto_session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC',
+            start_latitude=28.6139,
+            start_longitude=77.2090
+        )
+        
+        # Send location update
+        latitude = 28.6145
+        longitude = 77.2095
+        server_time = timezone.now()
+        
+        detect_zone_state(
+            student=self.student,
+            latitude=latitude,
+            longitude=longitude,
+            accuracy_meters=10,
+            capture_time=server_time,
+            server_time=server_time
+        )
+        
+        # Check that session was updated
+        auto_session.refresh_from_db()
+        self.assertEqual(float(auto_session.current_latitude), 28.6145)
+        self.assertEqual(float(auto_session.current_longitude), 77.2095)
+        
+        # Check that LocationHistory was created
+        history_count = LocationHistory.objects.filter(session=auto_session).count()
+        self.assertEqual(history_count, 1)
+    
+    def test_manual_start_rejected_with_active_automatic(self):
+        """Test that manual start is rejected when automatic session active"""
+        # Create active automatic session
+        auto_session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC',
+            start_latitude=28.6139,
+            start_longitude=77.2090
+        )
+        
+        # Try to start manual session
+        response = self.client.post('/api/tracking/sessions/start/', {
+            'start_latitude': 28.6150,
+            'start_longitude': 77.2100
+        }, content_type='application/json')
+        
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertFalse(data['success'])
+        self.assertIn('active journey', data['message'].lower())
+    
+    def test_manual_start_rejected_with_active_manual(self):
+        """Test that manual start is rejected when manual session active"""
+        # Create active manual session
+        manual_session = TravelSession.objects.create(
+            student=self.student,
+            parent=self.parent,
+            start_latitude=28.6139,
+            start_longitude=77.2090,
+            status='ACTIVE',
+            creation_mode='MANUAL'
+        )
+        
+        # Try to start another manual session
+        response = self.client.post('/api/tracking/sessions/start/', {
+            'start_latitude': 28.6150,
+            'start_longitude': 77.2100
+        }, content_type='application/json')
+        
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertFalse(data['success'])
+    
+    def test_privacy_settings_ends_automatic_journey(self):
+        """Test that disabling auto_journey ends active automatic journey"""
+        # Create active automatic session
+        auto_session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC',
+            start_latitude=28.6139,
+            start_longitude=77.2090
+        )
+        
+        # Disable auto_journey via privacy settings endpoint
+        response = self.client.post('/api/student/settings/privacy/', {
+            'auto_journey_enabled': False
+        }, content_type='application/json')
+        
+        self.assertEqual(response.status_code, 200)
+        
+        # Check that automatic session was ended
+        auto_session.refresh_from_db()
+        self.assertEqual(auto_session.status, 'ENDED')
+        self.assertEqual(auto_session.ended_reason, 'PRIVACY_DISABLED')
+        
+        # Check that user setting was updated
+        self.student.refresh_from_db()
+        self.assertFalse(self.student.auto_journey_enabled)
+    
+    def test_lazy_cleanup_ends_stale_automatic_session(self):
+        """Test that lazy cleanup ends stale automatic sessions"""
+        # Create an automatic session normally
+        auto_session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC',
+            start_latitude=28.6139,
+            start_longitude=77.2090
+        )
+        
+        # Update started_at to 25 hours ago using queryset update
+        old_time = timezone.now() - timedelta(hours=25)
+        TravelSession.objects.filter(id=auto_session.id).update(started_at=old_time)
+        
+        # Send a location update (triggers lazy cleanup)
+        detect_zone_state(
+            student=self.student,
+            latitude=28.6140,
+            longitude=77.2091,
+            accuracy_meters=10,
+            capture_time=timezone.now(),
+            server_time=timezone.now()
+        )
+        
+        # Check that stale session was ended
+        auto_session.refresh_from_db()
+        self.assertEqual(auto_session.status, 'ENDED')
+        self.assertEqual(auto_session.ended_reason, 'TIMEOUT')
+    
+    def test_home_to_college_complete_journey(self):
+        """Test complete Home to College journey"""
+        # Start at home
+        latitude = 28.6139
+        longitude = 77.2090
+        server_time = timezone.now()
+        
+        # Confirm entry to home
+        for _ in range(2):
+            detect_zone_state(
+                student=self.student,
+                latitude=latitude,
+                longitude=longitude,
+                accuracy_meters=10,
+                capture_time=server_time,
+                server_time=server_time
+            )
+            server_time += timedelta(seconds=20)
+        
+        # Exit home (should start automatic journey)
+        latitude = 28.6150
+        longitude = 77.2100
+        for _ in range(2):
+            detect_zone_state(
+                student=self.student,
+                latitude=latitude,
+                longitude=longitude,
+                accuracy_meters=10,
+                capture_time=server_time,
+                server_time=server_time
+            )
+            server_time += timedelta(seconds=20)
+        
+        # Check automatic journey started
+        auto_session = TravelSession.objects.filter(
+            student=self.student,
+            creation_mode='AUTOMATIC',
+            status='ACTIVE'
+        ).first()
+        self.assertIsNotNone(auto_session)
+        
+        # Enter college (should end automatic journey)
+        latitude = 28.6200
+        longitude = 77.2200
+        for _ in range(2):
+            detect_zone_state(
+                student=self.student,
+                latitude=latitude,
+                longitude=longitude,
+                accuracy_meters=10,
+                capture_time=server_time,
+                server_time=server_time
+            )
+            server_time += timedelta(seconds=20)
+        
+        # Check automatic journey ended
+        auto_session.refresh_from_db()
+        self.assertEqual(auto_session.status, 'ENDED')
+        self.assertEqual(auto_session.ended_reason, 'ENTRY')
+        self.assertEqual(float(auto_session.destination_latitude), 28.6200)
+        self.assertEqual(float(auto_session.destination_longitude), 77.2200)
+    
+    def test_management_command_cleanup_populates_duration(self):
+        """Test that management command cleanup populates duration field"""
+        from io import StringIO
+        from django.core.management import call_command
+        
+        # Create an automatic session normally
+        auto_session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC',
+            start_latitude=28.6139,
+            start_longitude=77.2090
+        )
+        
+        # Update started_at to 25 hours ago using queryset update
+        old_time = timezone.now() - timedelta(hours=25)
+        TravelSession.objects.filter(id=auto_session.id).update(started_at=old_time)
+        
+        # Run the cleanup command
+        out = StringIO()
+        call_command('cleanup_stale_automatic_sessions', '--hours=24', stdout=out)
+        
+        # Check that session was ended
+        auto_session.refresh_from_db()
+        self.assertEqual(auto_session.status, 'ENDED')
+        self.assertEqual(auto_session.ended_reason, 'TIMEOUT')
+        
+        # Check that duration was populated
+        self.assertIsNotNone(auto_session.duration)
+        self.assertGreater(auto_session.duration.total_seconds(), timedelta(hours=24).total_seconds())
+
+
+class PrivacySettingsEndpointTests(TestCase):
+    """Tests for privacy settings endpoint (Phase 4)"""
+    
+    def setUp(self):
+        self.student = CustomUser.objects.create_user(
+            username='teststudent',
+            email='student@test.com',
+            password='testpass123',
+            role='STUDENT',
+            auto_journey_enabled=True,
+            location_sharing_paused=False
+        )
+        
+        self.parent = CustomUser.objects.create_user(
+            username='testparent',
+            email='parent@test.com',
+            password='testpass123',
+            role='PARENT'
+        )
+        
+        StudentParentLink.objects.create(student=self.student, parent=self.parent)
+        self.client.login(username='teststudent', password='testpass123')
+    
+    def test_update_auto_journey_enabled(self):
+        """Test updating auto_journey_enabled setting"""
+        response = self.client.post('/api/student/settings/privacy/', {
+            'auto_journey_enabled': False
+        }, content_type='application/json')
+        
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data['success'])
+        self.assertFalse(data['auto_journey_enabled'])
+        
+        # Verify database was updated
+        self.student.refresh_from_db()
+        self.assertFalse(self.student.auto_journey_enabled)
+    
+    def test_update_location_sharing_paused(self):
+        """Test updating location_sharing_paused setting"""
+        response = self.client.post('/api/student/settings/privacy/', {
+            'location_sharing_paused': True
+        }, content_type='application/json')
+        
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data['success'])
+        self.assertTrue(data['location_sharing_paused'])
+        
+        # Verify database was updated
+        self.student.refresh_from_db()
+        self.assertTrue(self.student.location_sharing_paused)
+    
+    def test_update_both_settings(self):
+        """Test updating both privacy settings at once"""
+        response = self.client.post('/api/student/settings/privacy/', {
+            'auto_journey_enabled': False,
+            'location_sharing_paused': True
+        }, content_type='application/json')
+        
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data['success'])
+        self.assertFalse(data['auto_journey_enabled'])
+        self.assertTrue(data['location_sharing_paused'])
+        
+        # Verify database was updated
+        self.student.refresh_from_db()
+        self.assertFalse(self.student.auto_journey_enabled)
+        self.assertTrue(self.student.location_sharing_paused)
+    
+    def test_update_with_active_automatic_session(self):
+        """Test that updating privacy settings ends active automatic journey"""
+        # Create active automatic session
+        auto_session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC',
+            start_latitude=28.6139,
+            start_longitude=77.2090
+        )
+        
+        # Disable auto_journey
+        response = self.client.post('/api/student/settings/privacy/', {
+            'auto_journey_enabled': False
+        }, content_type='application/json')
+        
+        self.assertEqual(response.status_code, 200)
+        
+        # Check that automatic session was ended
+        auto_session.refresh_from_db()
+        self.assertEqual(auto_session.status, 'ENDED')
+        self.assertEqual(auto_session.ended_reason, 'PRIVACY_DISABLED')
+    
+    def test_parent_cannot_update_student_settings(self):
+        """Test that parents cannot update student privacy settings"""
+        self.client.logout()
+        self.client.login(username='testparent', password='testpass123')
+        
+        response = self.client.post('/api/student/settings/privacy/', {
+            'auto_journey_enabled': False
+        }, content_type='application/json')
+        
+        self.assertEqual(response.status_code, 403)
+    
+    def test_invalid_boolean_type(self):
+        """Test that invalid boolean types are rejected"""
+        response = self.client.post('/api/student/settings/privacy/', {
+            'auto_journey_enabled': 'false'  # String instead of boolean
+        }, content_type='application/json')
+        
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertFalse(data['success'])
+        self.assertIn('boolean', data['message'].lower())

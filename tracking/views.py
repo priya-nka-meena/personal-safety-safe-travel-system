@@ -39,6 +39,13 @@ def session_start(request):
             'message': 'Only students can start travel sessions'
         }, status=status.HTTP_403_FORBIDDEN)
     
+    # Phase 4: Check for existing active session (enforces single active session constraint)
+    if TravelSession.objects.filter(student=request.user, status='ACTIVE').exists():
+        return Response({
+            'success': False,
+            'message': 'An active journey already exists. End it first.'
+        }, status=status.HTTP_400_BAD_REQUEST)
+    
     serializer = TravelSessionCreateSerializer(data=request.data)
     if not serializer.is_valid():
         return Response({
@@ -75,7 +82,8 @@ def session_start(request):
         start_longitude=serializer.validated_data['start_longitude'],
         destination_latitude=serializer.validated_data.get('destination_latitude'),
         destination_longitude=serializer.validated_data.get('destination_longitude'),
-        status='ACTIVE'
+        status='ACTIVE',
+        creation_mode='MANUAL'  # Explicitly set to MANUAL for manual start
     )
     
     response_serializer = TravelSessionSerializer(session)
@@ -117,6 +125,21 @@ def session_location_update(request, session_id):
             'success': False,
             'errors': serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
+    
+    # Phase 4: Lazy cleanup for stale automatic sessions (fallback safety net)
+    from .utils import is_automatic_session_stale
+    stale_sessions = TravelSession.objects.filter(
+        student=request.user,
+        status='ACTIVE',
+        creation_mode='AUTOMATIC'
+    )
+    server_time = timezone.now()
+    for stale_session in stale_sessions:
+        if is_automatic_session_stale(stale_session):
+            stale_session.status = 'ENDED'
+            stale_session.ended_at = server_time
+            stale_session.ended_reason = 'TIMEOUT'
+            stale_session.save()
     
     # Use transaction to update session and add history atomically
     with transaction.atomic():
