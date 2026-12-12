@@ -530,6 +530,161 @@ def location_update(request):
     }, status=status.HTTP_200_OK)
 
 
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def student_location_update(request):
+    """
+    POST: Update student location for zone detection (Phase 3)
+    Session-independent - works without active TravelSession
+    Only students can update their location
+    """
+    # Import zone detection configuration
+    from tracking.utils import GPS_ACCURACY_THRESHOLD_METERS, GPS_FUTURE_THRESHOLD_SECONDS, GPS_STALE_THRESHOLD_SECONDS
+    
+    if request.user.role != 'STUDENT':
+        return Response({
+            'success': False,
+            'message': 'Only students can update location'
+        }, status=status.HTTP_403_FORBIDDEN)
+    
+    # Privacy check: if location sharing is paused, reject
+    if request.user.location_sharing_paused:
+        return Response({
+            'success': False,
+            'message': 'Location sharing is paused',
+            'code': 'LOCATION_SHARING_PAUSED'
+        }, status=status.HTTP_400_BAD_REQUEST)
+    
+    # Validate required fields
+    latitude = request.data.get('latitude')
+    longitude = request.data.get('longitude')
+    
+    if not latitude or not longitude:
+        return Response({
+            'success': False,
+            'message': 'latitude and longitude are required'
+        }, status=status.HTTP_400_BAD_REQUEST)
+    
+    try:
+        latitude = float(latitude)
+        longitude = float(longitude)
+    except ValueError:
+        return Response({
+            'success': False,
+            'message': 'Invalid coordinates format'
+        }, status=status.HTTP_400_BAD_REQUEST)
+    
+    # Validate coordinate ranges
+    if not (-90 <= latitude <= 90) or not (-180 <= longitude <= 180):
+        return Response({
+            'success': False,
+            'message': 'Coordinates out of valid range'
+        }, status=status.HTTP_400_BAD_REQUEST)
+    
+    # Get optional fields
+    accuracy_meters = request.data.get('accuracy_meters')
+    capture_time_str = request.data.get('capture_time')
+    
+    # Parse capture time if provided
+    capture_time = None
+    if capture_time_str:
+        try:
+            from datetime import datetime
+            capture_time = datetime.fromisoformat(capture_time_str.replace('Z', '+00:00'))
+            if capture_time.tzinfo is None:
+                capture_time = capture_time.replace(tzinfo=timezone.utc)
+        except (ValueError, AttributeError):
+            capture_time = None
+    
+    server_time = timezone.now()
+    
+    # GPS accuracy validation
+    if accuracy_meters is not None:
+        try:
+            accuracy_meters = float(accuracy_meters)
+        except ValueError:
+            return Response({
+                'success': False,
+                'message': 'Invalid accuracy_meters format'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        if accuracy_meters > GPS_ACCURACY_THRESHOLD_METERS:
+            # Poor accuracy - store location but skip zone detection
+            from tracking.models import StudentLatestLocation
+            
+            StudentLatestLocation.objects.update_or_create(
+                student=request.user,
+                defaults={
+                    'latitude': latitude,
+                    'longitude': longitude,
+                    'accuracy_meters': accuracy_meters,
+                    'capture_time': capture_time or server_time,
+                }
+            )
+            
+            return Response({
+                'success': True,
+                'message': 'Location updated (accuracy too poor for zone detection)',
+                'location': {
+                    'latitude': latitude,
+                    'longitude': longitude,
+                    'accuracy_meters': accuracy_meters,
+                    'server_time': server_time.isoformat()
+                },
+                'zone_state': None
+            }, status=status.HTTP_200_OK)
+    
+    # Timestamp validation
+    if capture_time:
+        # Reject future timestamps
+        time_diff = (capture_time - server_time).total_seconds()
+        if time_diff > GPS_FUTURE_THRESHOLD_SECONDS:
+            return Response({
+                'success': False,
+                'message': 'Capture time is in the future'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        # Reject stale timestamps
+        if time_diff < -GPS_STALE_THRESHOLD_SECONDS:
+            return Response({
+                'success': False,
+                'message': 'Capture time is too old (stale)'
+            }, status=status.HTTP_400_BAD_REQUEST)
+    
+    # Import zone detection utility
+    from tracking.utils import detect_zone_state
+    
+    # Perform zone detection
+    zone_state = detect_zone_state(
+        student=request.user,
+        latitude=latitude,
+        longitude=longitude,
+        accuracy_meters=accuracy_meters,
+        capture_time=capture_time,
+        server_time=server_time
+    )
+    
+    # Build response
+    response_data = {
+        'success': True,
+        'message': 'Location updated successfully',
+        'location': {
+            'latitude': latitude,
+            'longitude': longitude,
+            'accuracy_meters': accuracy_meters,
+            'server_time': server_time.isoformat()
+        }
+    }
+    
+    if zone_state is not None:
+        response_data['zone_state'] = zone_state
+    else:
+        response_data['zone_state'] = None
+        response_data['message'] = 'Location updated (zone detection disabled)'
+    
+    return Response(response_data, status=status.HTTP_200_OK)
+
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def travel_status(request):

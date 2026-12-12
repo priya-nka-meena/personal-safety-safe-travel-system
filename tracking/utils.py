@@ -2,8 +2,24 @@ import math
 import requests
 from django.utils import timezone
 from datetime import timedelta
+from django.db import transaction
 
 _REVERSE_GEOCODE_CACHE = {}
+
+# ==================== ZONE DETECTION CONFIGURATION (Phase 3) ====================
+# GPS validation thresholds
+GPS_ACCURACY_THRESHOLD_METERS = 50  # Reject updates with worse accuracy
+GPS_STALE_THRESHOLD_SECONDS = 300   # 5 minutes - reject stale updates
+GPS_FUTURE_THRESHOLD_SECONDS = 60   # 1 minute - reject future timestamps
+
+# Confirmation logic
+CONFIRMATION_REQUIRED = 2            # Number of confirmations needed
+CONFIRMATION_TIMEOUT_SECONDS = 300   # 5 minutes - reset candidates after gap
+MIN_CONFIRMATION_INTERVAL_SECONDS = 15  # Minimum time between confirmations
+
+# Zone detection
+ZONE_TRANSITION_BUFFER_SECONDS = 60  # Window to detect direct zone-to-zone movement
+# ================================================================================
 
 
 def haversine_distance(lat1, lon1, lat2, lon2):
@@ -176,3 +192,244 @@ def mark_session_expired(session):
         session.save()
         return True
     return False
+
+
+def detect_zone_state(student, latitude, longitude, accuracy_meters, capture_time, server_time):
+    """
+    Detect if student is inside/outside safe zones using confirmation logic.
+    
+    Args:
+        student: CustomUser instance (student)
+        latitude, longitude: Current GPS coordinates
+        accuracy_meters: GPS accuracy (optional)
+        capture_time: Phone's capture timestamp (optional)
+        server_time: Server receipt timestamp
+    
+    Returns:
+        dict: Current zone state or None if zone detection skipped
+    """
+    from .models import StudentZoneState, ZoneTransitionEvent, StudentLatestLocation
+    from core.models import SafePlace
+    
+    # Privacy check: if auto_journey_enabled is False, skip zone detection
+    if not student.auto_journey_enabled:
+        # Still store location, but skip zone detection
+        StudentLatestLocation.objects.update_or_create(
+            student=student,
+            defaults={
+                'latitude': latitude,
+                'longitude': longitude,
+                'accuracy_meters': accuracy_meters,
+                'capture_time': capture_time or server_time,
+            }
+        )
+        return None
+    
+    # Get or create StudentZoneState with row-level locking for concurrency
+    zone_state, created = StudentZoneState.objects.select_for_update().get_or_create(
+        student=student,
+        defaults={
+            'zone_status': 'UNKNOWN',
+            'last_latitude': latitude,
+            'last_longitude': longitude,
+            'last_location_accuracy': accuracy_meters,
+            'last_location_capture_time': capture_time or server_time,
+            'last_location_server_time': server_time,
+        }
+    )
+    
+    # Update last location
+    zone_state.last_latitude = latitude
+    zone_state.last_longitude = longitude
+    zone_state.last_location_accuracy = accuracy_meters
+    zone_state.last_location_capture_time = capture_time or server_time
+    zone_state.last_location_server_time = server_time
+    
+    # Time separation check
+    if zone_state.latest_confirmation_time:
+        time_since_last = (server_time - zone_state.latest_confirmation_time).total_seconds()
+        if time_since_last < MIN_CONFIRMATION_INTERVAL_SECONDS:
+            # Too soon after last confirmation, skip
+            zone_state.save(update_fields=['last_latitude', 'last_longitude', 'last_location_accuracy', 
+                                          'last_location_capture_time', 'last_location_server_time'])
+            return {
+                'status': zone_state.zone_status,
+                'safe_place_name': zone_state.current_safe_place.name if zone_state.current_safe_place else None,
+                'safe_place_id': str(zone_state.current_safe_place.id) if zone_state.current_safe_place else None,
+            }
+    
+    # Reset candidates on gap
+    if zone_state.latest_confirmation_time:
+        time_since_last = (server_time - zone_state.latest_confirmation_time).total_seconds()
+        if time_since_last > CONFIRMATION_TIMEOUT_SECONDS:
+            zone_state.candidate_safe_place = None
+            zone_state.candidate_status = None
+            zone_state.confirmation_count = 0
+            zone_state.first_confirmation_time = None
+    
+    # Get active safe places
+    safe_places = SafePlace.objects.filter(
+        student=student,
+        is_active=True
+    )
+    
+    # If no active safe places, immediately set OUTSIDE state
+    if not safe_places.exists():
+        zone_state.zone_status = 'OUTSIDE'
+        zone_state.current_safe_place = None
+        zone_state.candidate_safe_place = None
+        zone_state.candidate_status = None
+        zone_state.confirmation_count = 0
+        zone_state.first_confirmation_time = None
+        zone_state.latest_confirmation_time = None
+        zone_state.save(update_fields=[
+            'last_latitude', 'last_longitude', 'last_location_accuracy',
+            'last_location_capture_time', 'last_location_server_time',
+            'current_safe_place', 'zone_status',
+            'candidate_safe_place', 'candidate_status', 'confirmation_count',
+            'first_confirmation_time', 'latest_confirmation_time'
+        ])
+        
+        # Store latest location
+        StudentLatestLocation.objects.update_or_create(
+            student=student,
+            defaults={
+                'latitude': latitude,
+                'longitude': longitude,
+                'accuracy_meters': accuracy_meters,
+                'capture_time': capture_time or server_time,
+            }
+        )
+        
+        return {
+            'status': 'OUTSIDE',
+            'safe_place_name': None,
+            'safe_place_id': None,
+        }
+    
+    # Calculate distances and determine immediate state
+    closest_place = None
+    closest_distance = float('inf')
+    immediate_status = 'OUTSIDE'
+    
+    for place in safe_places:
+        distance_km = haversine_distance(
+            float(latitude), float(longitude),
+            float(place.latitude), float(place.longitude)
+        )
+        distance_meters = distance_km * 1000
+        
+        # Determine immediate state for this place
+        if distance_meters <= place.entry_threshold_meters:
+            immediate_status = 'INSIDE'
+            if distance_meters < closest_distance:
+                closest_distance = distance_meters
+                closest_place = place
+        elif distance_meters > place.exit_threshold_meters:
+            # Outside this place
+            pass
+        else:
+            # In hysteresis zone - maintain previous state for this place
+            pass
+    
+    # Determine candidate state
+    if immediate_status == 'INSIDE' and closest_place:
+        candidate_place = closest_place
+        candidate_status = 'INSIDE'
+    else:
+        candidate_place = None
+        candidate_status = 'OUTSIDE'
+    
+    # Confirmation logic
+    current_place_id = zone_state.current_safe_place.id if zone_state.current_safe_place else None
+    candidate_place_id = candidate_place.id if candidate_place else None
+    
+    # Check if candidate matches current confirmed state (both place and status)
+    if candidate_place_id == current_place_id and candidate_status == zone_state.zone_status:
+        # Candidate matches current confirmed state - reset candidates
+        zone_state.candidate_safe_place = None
+        zone_state.candidate_status = None
+        zone_state.confirmation_count = 0
+        zone_state.first_confirmation_time = None
+    else:
+        # Candidate differs from current state
+        # Check if this is the same candidate as before (for confirmation counting)
+        current_candidate_place_id = zone_state.candidate_safe_place.id if zone_state.candidate_safe_place else None
+        current_candidate_status = zone_state.candidate_status
+        
+        if candidate_place_id == current_candidate_place_id and candidate_status == current_candidate_status:
+            # Same candidate - increment confirmation
+            zone_state.confirmation_count += 1
+            zone_state.latest_confirmation_time = server_time
+            
+            if zone_state.confirmation_count >= CONFIRMATION_REQUIRED:
+                # CONFIRM TRANSITION
+                with transaction.atomic():
+                    # Record transition event
+                    transition_type = 'ENTRY' if candidate_status == 'INSIDE' else 'EXIT'
+                    
+                    # For exit, use previous place; for entry, use candidate place
+                    event_place = zone_state.current_safe_place if transition_type == 'EXIT' else candidate_place
+                    
+                    if event_place:
+                        ZoneTransitionEvent.objects.create(
+                            student=student,
+                            transition_type=transition_type,
+                            safe_place=event_place,
+                            latitude=latitude,
+                            longitude=longitude,
+                            accuracy_meters=accuracy_meters,
+                            distance_from_center_meters=closest_distance if closest_place else 0,
+                        )
+                    
+                    # Update zone state
+                    zone_state.previous_safe_place = zone_state.current_safe_place
+                    zone_state.current_safe_place = candidate_place
+                    zone_state.zone_status = candidate_status
+                    
+                    if transition_type == 'ENTRY':
+                        zone_state.last_zone_entry_time = server_time
+                    else:
+                        zone_state.last_zone_exit_time = server_time
+                    
+                    # Reset candidates
+                    zone_state.candidate_safe_place = None
+                    zone_state.candidate_status = None
+                    zone_state.confirmation_count = 0
+                    zone_state.first_confirmation_time = None
+        else:
+            # New candidate - reset and start fresh
+            zone_state.candidate_safe_place = candidate_place
+            zone_state.candidate_status = candidate_status
+            zone_state.confirmation_count = 1
+            zone_state.first_confirmation_time = server_time
+            zone_state.latest_confirmation_time = server_time
+    
+    # Save zone state
+    update_fields = [
+        'last_latitude', 'last_longitude', 'last_location_accuracy',
+        'last_location_capture_time', 'last_location_server_time',
+        'candidate_safe_place', 'candidate_status', 'confirmation_count',
+        'first_confirmation_time', 'latest_confirmation_time',
+        'current_safe_place', 'zone_status', 'previous_safe_place',
+        'last_zone_entry_time', 'last_zone_exit_time',
+    ]
+    zone_state.save(update_fields=update_fields)
+    
+    # Store latest location
+    StudentLatestLocation.objects.update_or_create(
+        student=student,
+        defaults={
+            'latitude': latitude,
+            'longitude': longitude,
+            'accuracy_meters': accuracy_meters,
+            'capture_time': capture_time or server_time,
+        }
+    )
+    
+    return {
+        'status': zone_state.zone_status,
+        'safe_place_name': zone_state.current_safe_place.name if zone_state.current_safe_place else None,
+        'safe_place_id': str(zone_state.current_safe_place.id) if zone_state.current_safe_place else None,
+        'distance_from_center_meters': closest_distance if closest_place and closest_place == zone_state.current_safe_place else None,
+    }

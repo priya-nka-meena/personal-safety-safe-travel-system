@@ -93,9 +93,20 @@ WSGI_APPLICATION = 'safety_system.wsgi.application'
 
 #  this new databases for migration to postgresql
 
+# Use DATABASE_URL from environment variable for secure credential management
+# If not set, Django will fail with a clear error message
+DATABASE_URL = os.environ.get('DATABASE_URL')
+
+if not DATABASE_URL:
+    raise ValueError(
+        "DATABASE_URL environment variable is not set. "
+        "Please set it with your PostgreSQL credentials, e.g.: "
+        "postgresql://username:password@127.0.0.1:5432/safety_db"
+    )
+
 DATABASES = {
     'default': dj_database_url.config(
-        default='postgresql://postgres:postgres@localhost:5432/safety_db',
+        default=DATABASE_URL,
         conn_max_age=600,
     )
 }
