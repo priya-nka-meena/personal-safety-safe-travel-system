@@ -33,14 +33,14 @@ const ParentDashboard = () => {
   const [selectedSessionId, setSelectedSessionId] = useState(null);
   const [selectedJourneyId, setSelectedJourneyId] = useState(null);
   const [dashboardView, setDashboardView] = useState('monitoring'); // 'monitoring', 'history', 'journey', 'alerts', 'sos-history'
-  
+
   // Parent home location state (static reference point)
   const [parentHomeLocation, setParentHomeLocation] = useState(null);
   const [homeLocationError, setHomeLocationError] = useState("");
   const [homeLocationLoading, setHomeLocationLoading] = useState(false);
   const [showHomeLocationEdit, setShowHomeLocationEdit] = useState(false);
   const [homeLocationInput, setHomeLocationInput] = useState({ latitude: '', longitude: '' });
-  
+
   // Session polling for selected student
   const { sessionData, history } = useSessionPolling(selectedSessionId, !!selectedSessionId);
 
@@ -67,7 +67,7 @@ const ParentDashboard = () => {
       }
 
       setAlerts(Array.isArray(alertData) ? alertData : []);
-      
+
       // Also update from dedicated home location endpoint
       if (homeLoc?.success && homeLoc.home_latitude && homeLoc.home_longitude) {
         setParentHomeLocation({
@@ -154,25 +154,25 @@ const ParentDashboard = () => {
     e.preventDefault();
     setHomeLocationLoading(true);
     setHomeLocationError("");
-    
+
     try {
       const latitude = parseFloat(homeLocationInput.latitude);
       const longitude = parseFloat(homeLocationInput.longitude);
-      
+
       if (isNaN(latitude) || isNaN(longitude)) {
         setHomeLocationError("Invalid coordinates");
         setHomeLocationLoading(false);
         return;
       }
-      
+
       if (!(-90 <= latitude <= 90) || !(-180 <= longitude <= 180)) {
         setHomeLocationError("Coordinates out of valid range");
         setHomeLocationLoading(false);
         return;
       }
-      
+
       const result = await updateParentHomeLocation(latitude, longitude);
-      
+
       if (result?.success) {
         setParentHomeLocation({ latitude, longitude });
         setShowHomeLocationEdit(false);
@@ -210,11 +210,11 @@ const ParentDashboard = () => {
   const studentLocation = sessionData?.current_latitude && sessionData?.current_longitude
     ? { latitude: parseFloat(sessionData.current_latitude), longitude: parseFloat(sessionData.current_longitude) }
     : null;
-  
+
   const destination = sessionData?.destination_latitude && sessionData?.destination_longitude
     ? { latitude: parseFloat(sessionData.destination_latitude), longitude: parseFloat(sessionData.destination_longitude) }
     : null;
-  
+
   const routePoints = history.map(point => ({
     latitude: parseFloat(point.latitude),
     longitude: parseFloat(point.longitude)
@@ -231,9 +231,9 @@ const ParentDashboard = () => {
     const R = 6371; // Earth's radius in km
     const dLat = (lat2 - lat1) * Math.PI / 180;
     const dLon = (lon2 - lon1) * Math.PI / 180;
-    const a = 
+    const a =
       Math.sin(dLat/2) * Math.sin(dLat/2) +
-      Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * 
+      Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
       Math.sin(dLon/2) * Math.sin(dLon/2);
     const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
     return R * c;
@@ -305,7 +305,7 @@ const ParentDashboard = () => {
                 {homeLocationError}
               </div>
             )}
-            
+
             {!showHomeLocationEdit ? (
               <>
                 {parentHomeLocation ? (
@@ -549,6 +549,22 @@ const ParentDashboard = () => {
                           <div className="card-header bg-white d-flex justify-content-between align-items-center flex-wrap gap-2">
                             <span className="fw-semibold">{s.full_name || s.username}</span>
                             <div className="d-flex gap-1 flex-wrap">
+                              {/* Phase 6: Location sharing status badge */}
+                              <span
+                                className={`badge ${
+                                  s.location_sharing_paused
+                                    ? 'bg-warning'
+                                    : s.location_is_stale || s.location_status === 'location_unavailable'
+                                      ? 'bg-secondary'
+                                      : 'bg-success'
+                                }`}
+                              >
+                                {s.location_sharing_paused
+                                  ? 'Sharing Paused'
+                                  : s.location_is_stale || s.location_status === 'location_unavailable'
+                                    ? 'Location Unavailable'
+                                    : 'Sharing Active'}
+                              </span>
                               <span
                                 className={`badge ${s.is_online ? "bg-success" : "bg-secondary"}`}
                               >

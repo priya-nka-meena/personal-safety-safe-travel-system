@@ -10,6 +10,7 @@ import {
   getTravelStatus,
   getCurrentUser,
   formatApiError,
+  updateStudentPrivacySettings,
 } from "../../services/api";
 import LocationName from "../common/LocationName";
 import "../Dashboard.css";
@@ -47,6 +48,12 @@ const StudentDashboard = () => {
   const [studentId, setStudentId] = useState(null);
   const [linkedParentsCount, setLinkedParentsCount] = useState(0);
   const [locationUpdateError, setLocationUpdateError] = useState("");
+
+  // Phase 6: Privacy settings state
+  const [locationSharingPaused, setLocationSharingPaused] = useState(false);
+  const [autoJourneyEnabled, setAutoJourneyEnabled] = useState(false);
+  const [privacyLoading, setPrivacyLoading] = useState(false);
+  const [privacyError, setPrivacyError] = useState("");
 
   const watchIdRef = useRef(null);
   const lastSendRef = useRef(0);
@@ -143,6 +150,10 @@ const StudentDashboard = () => {
         if (me?.invite_code) setInviteCode(me.invite_code);
         if (me?.user_id) setStudentId(me.user_id);
         if (me?.linked_parents_count != null) setLinkedParentsCount(me.linked_parents_count);
+
+        // Phase 6: Load privacy settings from auth_me response
+        if (me?.location_sharing_paused !== undefined) setLocationSharingPaused(me.location_sharing_paused);
+        if (me?.auto_journey_enabled !== undefined) setAutoJourneyEnabled(me.auto_journey_enabled);
 
         // Check for active SOS
         const active = alerts.find(a => a.status === 'ACTIVE');
@@ -318,7 +329,7 @@ const StudentDashboard = () => {
 
   const handleCancelSOS = async () => {
     if (!activeSOS) return;
-    
+
     setSosLoading(true);
     try {
       await cancelSOSAlert(activeSOS.id);
@@ -331,6 +342,65 @@ const StudentDashboard = () => {
       setStatusMessage(formatApiError(error));
     } finally {
       setSosLoading(false);
+    }
+  };
+
+  // Phase 6: Privacy settings handlers
+  const handleToggleLocationSharing = async () => {
+    setPrivacyLoading(true);
+    setPrivacyError("");
+    setStatusMessage("");
+
+    try {
+      const newValue = !locationSharingPaused;
+      const response = await updateStudentPrivacySettings(newValue, autoJourneyEnabled);
+
+      if (response.success !== false) {
+        setLocationSharingPaused(response.location_sharing_paused);
+        setStatusVariant("success");
+        setStatusMessage(newValue
+          ? "Location sharing paused. Your location is now hidden from parents."
+          : "Location sharing resumed. Your location is now visible to parents.");
+      } else {
+        setPrivacyError(response.message || "Failed to update location sharing setting");
+        setStatusVariant("danger");
+        setStatusMessage(response.message || "Failed to update location sharing setting");
+      }
+    } catch (error) {
+      setPrivacyError(formatApiError(error));
+      setStatusVariant("danger");
+      setStatusMessage(formatApiError(error));
+    } finally {
+      setPrivacyLoading(false);
+    }
+  };
+
+  const handleToggleAutoJourney = async () => {
+    setPrivacyLoading(true);
+    setPrivacyError("");
+    setStatusMessage("");
+
+    try {
+      const newValue = !autoJourneyEnabled;
+      const response = await updateStudentPrivacySettings(locationSharingPaused, newValue);
+
+      if (response.success !== false) {
+        setAutoJourneyEnabled(response.auto_journey_enabled);
+        setStatusVariant("success");
+        setStatusMessage(newValue
+          ? "Automatic journey detection enabled. Journeys will be tracked automatically."
+          : "Automatic journey detection disabled. Manual tracking remains available.");
+      } else {
+        setPrivacyError(response.message || "Failed to update automatic journey setting");
+        setStatusVariant("danger");
+        setStatusMessage(response.message || "Failed to update automatic journey setting");
+      }
+    } catch (error) {
+      setPrivacyError(formatApiError(error));
+      setStatusVariant("danger");
+      setStatusMessage(formatApiError(error));
+    } finally {
+      setPrivacyLoading(false);
     }
   };
 
@@ -386,6 +456,18 @@ const StudentDashboard = () => {
               className="btn-close"
               aria-label="Close"
               onClick={() => setLocationUpdateError("")}
+            />
+          </div>
+        )}
+
+        {privacyError && (
+          <div className="alert alert-danger alert-dismissible fade show" role="alert">
+            {privacyError}
+            <button
+              type="button"
+              className="btn-close"
+              aria-label="Close"
+              onClick={() => setPrivacyError("")}
             />
           </div>
         )}
@@ -562,6 +644,62 @@ const StudentDashboard = () => {
                 <div className="text-muted small">Linked parents</div>
                 <div className="fw-semibold">{linkedParentsCount}</div>
               </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Phase 6: Privacy Settings Card */}
+        <div className="card shadow-sm border-0 mt-4">
+          <div className="card-header bg-white">
+            <h5 className="mb-0">🔒 Privacy Settings</h5>
+          </div>
+          <div className="card-body">
+            <p className="small text-muted mb-3">
+              Control your location sharing and automatic journey detection preferences.
+            </p>
+
+            <div className="mb-3">
+              <div className="d-flex justify-content-between align-items-center mb-2">
+                <label className="form-label mb-0 fw-semibold">Pause Location Sharing</label>
+                <div className="form-check form-switch">
+                  <input
+                    className="form-check-input"
+                    type="checkbox"
+                    id="locationSharingToggle"
+                    checked={locationSharingPaused}
+                    onChange={handleToggleLocationSharing}
+                    disabled={privacyLoading}
+                  />
+                </div>
+              </div>
+              <p className="small text-muted mb-0">
+                {locationSharingPaused
+                  ? "Your location is hidden from parents. Location updates are blocked."
+                  : "Your location is shared with parents. Location updates are sent when traveling."}
+              </p>
+            </div>
+
+            <hr />
+
+            <div className="mb-0">
+              <div className="d-flex justify-content-between align-items-center mb-2">
+                <label className="form-label mb-0 fw-semibold">Automatic Journey Detection</label>
+                <div className="form-check form-switch">
+                  <input
+                    className="form-check-input"
+                    type="checkbox"
+                    id="autoJourneyToggle"
+                    checked={autoJourneyEnabled}
+                    onChange={handleToggleAutoJourney}
+                    disabled={privacyLoading}
+                  />
+                </div>
+              </div>
+              <p className="small text-muted mb-0">
+                {autoJourneyEnabled
+                  ? "Journeys are automatically tracked when you leave or enter safe places."
+                  : "Manual tracking only. Automatic journey detection is disabled."}
+              </p>
             </div>
           </div>
         </div>

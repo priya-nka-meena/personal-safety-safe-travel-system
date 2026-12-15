@@ -292,4 +292,12 @@ export const getSOSAlertHistory = async () => {
   return response.data;
 };
 
+export const updateStudentPrivacySettings = async (locationSharingPaused, autoJourneyEnabled) => {
+  const response = await api.post('/api/student/settings/privacy/', {
+    location_sharing_paused: locationSharingPaused,
+    auto_journey_enabled: autoJourneyEnabled,
+  });
+  return response.data;
+};
+
 export default api;

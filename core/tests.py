@@ -1321,6 +1321,264 @@ class ParentMonitoringTests(TestCase):
         data2 = response2.json()
         self.assertEqual(len(data2['students']), 1)
 
+    # ==================== PHASE 6: PRIVACY ENFORCEMENT TESTS ====================
+
+    def test_manual_location_update_rejected_when_sharing_paused(self):
+        """Test manual location update is rejected when location sharing is paused"""
+        from tracking.models import TravelSession
+
+        self.student.location_sharing_paused = True
+        self.student.save()
+
+        # Create active manual session
+        session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='MANUAL',
+            start_latitude=28.6139,
+            start_longitude=77.2090,
+            current_latitude=28.6139,
+            current_longitude=77.2090
+        )
+
+        # Try to update location
+        self.client.login(username='teststudent', password='testpass123')
+        response = self.client.post(f'/api/tracking/sessions/{session.id}/location/', {
+            'latitude': 28.6170,
+            'longitude': 77.2170
+        })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()['code'], 'LOCATION_SHARING_PAUSED')
+
+    def test_manual_location_update_available_when_auto_disabled(self):
+        """Test manual location update remains available when auto_journey_enabled=False"""
+        from tracking.models import TravelSession
+
+        self.student.auto_journey_enabled = False
+        self.student.save()
+
+        # Create active manual session
+        session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='MANUAL',
+            start_latitude=28.6139,
+            start_longitude=77.2090,
+            current_latitude=28.6139,
+            current_longitude=77.2090
+        )
+
+        # Update location should succeed
+        self.client.login(username='teststudent', password='testpass123')
+        response = self.client.post(f'/api/tracking/sessions/{session.id}/location/', {
+            'latitude': 28.6170,
+            'longitude': 77.2170
+        })
+
+        self.assertEqual(response.status_code, 200)
+        session.refresh_from_db()
+        self.assertEqual(float(session.current_latitude), 28.6170)
+
+    def test_zone_detection_skipped_when_sharing_paused(self):
+        """Test zone detection is skipped when location sharing is paused"""
+        from tracking.models import StudentZoneState, StudentLatestLocation
+        from tracking.utils import detect_zone_state
+
+        self.student.location_sharing_paused = True
+        self.student.save()
+
+        # Create safe place
+        safe_place = SafePlace.objects.create(
+            student=self.student,
+            created_by=self.parent,
+            name='Home',
+            address='123 Home St',
+            latitude=28.6139,
+            longitude=77.2090,
+            radius_meters=100
+        )
+
+        # Call detect_zone_state directly
+        server_time = timezone.now()
+        result = detect_zone_state(
+            student=self.student,
+            latitude=28.6139,
+            longitude=77.2090,
+            accuracy_meters=10,
+            capture_time=None,
+            server_time=server_time
+        )
+
+        # Zone detection should be skipped (returns None)
+        self.assertIsNone(result)
+
+        # Location should NOT be stored when sharing is paused
+        latest = StudentLatestLocation.objects.filter(student=self.student).first()
+        self.assertIsNone(latest)
+
+    def test_auto_journey_ends_when_sharing_paused(self):
+        """Test active automatic journey ends when sharing is paused"""
+        from tracking.models import TravelSession
+
+        # Create active automatic session
+        session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC',
+            start_latitude=28.6139,
+            start_longitude=77.2090
+        )
+
+        # Pause sharing
+        self.client.login(username='teststudent', password='testpass123')
+        response = self.client.post('/api/student/settings/privacy/', {
+            'location_sharing_paused': True
+        })
+
+        self.assertEqual(response.status_code, 200)
+
+        # Session should be ended
+        session.refresh_from_db()
+        self.assertEqual(session.status, 'ENDED')
+        self.assertEqual(session.ended_reason, 'PRIVACY_DISABLED')
+
+    def test_auto_journey_ends_via_zone_detection_when_paused(self):
+        """Test active automatic journey ends via zone detection when sharing is paused"""
+        from tracking.models import TravelSession, StudentLatestLocation
+        from tracking.utils import detect_zone_state
+
+        # Create active automatic session
+        session = TravelSession.objects.create(
+            student=self.student,
+            status='ACTIVE',
+            creation_mode='AUTOMATIC',
+            start_latitude=28.6139,
+            start_longitude=77.2090
+        )
+
+        # Pause sharing
+        self.student.location_sharing_paused = True
+        self.student.save()
+
+        # Call detect_zone_state directly
+        server_time = timezone.now()
+        result = detect_zone_state(
+            student=self.student,
+            latitude=28.6170,
+            longitude=77.2170,
+            accuracy_meters=10,
+            capture_time=None,
+            server_time=server_time
+        )
+
+        # Zone detection should be skipped (returns None)
+        self.assertIsNone(result)
+
+        # Session should be ended
+        session.refresh_from_db()
+        self.assertEqual(session.status, 'ENDED')
+        self.assertEqual(session.ended_reason, 'PRIVACY_DISABLED')
+
+        # Location should NOT be stored when sharing is paused
+        latest = StudentLatestLocation.objects.filter(student=self.student).first()
+        self.assertIsNone(latest)
+
+    def test_auth_me_returns_privacy_settings(self):
+        """Test auth_me returns privacy settings for students"""
+        self.student.location_sharing_paused = True
+        self.student.auto_journey_enabled = False
+        self.student.save()
+
+        self.client.login(username='teststudent', password='testpass123')
+        response = self.client.get('/api/auth/me/')
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data['location_sharing_paused'])
+        self.assertFalse(data['auto_journey_enabled'])
+
+    def test_parent_monitoring_sharing_paused_status(self):
+        """Test parent monitoring reports sharing paused status"""
+        self.student.location_sharing_paused = True
+        self.student.save()
+
+        self.client.login(username='testparent', password='testpass123')
+        response = self.client.get('/api/parent/monitoring/')
+        data = response.json()
+        student_data = data['students'][0]
+
+        self.assertTrue(student_data['location_sharing_paused'])
+        self.assertEqual(student_data['location_status'], 'location_unavailable')
+        self.assertIsNone(student_data['latest_location'])
+
+    def test_parent_monitoring_sharing_active_status(self):
+        """Test parent monitoring reports sharing active status"""
+        from tracking.models import StudentLatestLocation
+
+        self.student.location_sharing_paused = False
+        self.student.save()
+
+        # Create fresh location
+        StudentLatestLocation.objects.create(
+            student=self.student,
+            latitude=28.6170,
+            longitude=77.2170,
+            capture_time=timezone.now()
+        )
+
+        self.client.login(username='testparent', password='testpass123')
+        response = self.client.get('/api/parent/monitoring/')
+        data = response.json()
+        student_data = data['students'][0]
+
+        self.assertFalse(student_data['location_sharing_paused'])
+        self.assertIsNotNone(student_data['latest_location'])
+
+    def test_parent_monitoring_location_unavailable_status(self):
+        """Test parent monitoring reports location unavailable when stale"""
+        from tracking.models import StudentLatestLocation
+
+        self.student.location_sharing_paused = False
+        self.student.save()
+
+        # Create stale location
+        stale_time = timezone.now() - timedelta(minutes=10)
+        StudentLatestLocation.objects.create(
+            student=self.student,
+            latitude=28.6170,
+            longitude=77.2170,
+            capture_time=stale_time
+        )
+        StudentLatestLocation.objects.filter(student=self.student).update(server_time=stale_time)
+
+        self.client.login(username='testparent', password='testpass123')
+        response = self.client.get('/api/parent/monitoring/')
+        data = response.json()
+        student_data = data['students'][0]
+
+        self.assertFalse(student_data['location_sharing_paused'])
+        self.assertTrue(student_data['location_is_stale'])
+
+    def test_parent_monitoring_backward_compatibility(self):
+        """Test existing parent monitoring fields remain unchanged"""
+        self.client.login(username='testparent', password='testpass123')
+        response = self.client.get('/api/parent/monitoring/')
+        data = response.json()
+        student_data = data['students'][0]
+
+        # Existing fields should still be present
+        self.assertIn('link_id', student_data)
+        self.assertIn('student_id', student_data)
+        self.assertIn('username', student_data)
+        self.assertIn('full_name', student_data)
+        self.assertIn('travel_active', student_data)
+        self.assertIn('is_online', student_data)
+        self.assertIn('session_id', student_data)
+        self.assertIn('latest_location', student_data)
+        self.assertIn('home_latitude', student_data)
+        self.assertIn('home_longitude', student_data)
+
     def test_non_parent_access_denied(self):
         """Test non-parent cannot access monitoring endpoint"""
         self.client.logout()

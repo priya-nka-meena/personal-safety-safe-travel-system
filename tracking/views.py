@@ -38,21 +38,21 @@ def session_start(request):
             'success': False,
             'message': 'Only students can start travel sessions'
         }, status=status.HTTP_403_FORBIDDEN)
-    
+
     # Phase 4: Check for existing active session (enforces single active session constraint)
     if TravelSession.objects.filter(student=request.user, status='ACTIVE').exists():
         return Response({
             'success': False,
             'message': 'An active journey already exists. End it first.'
         }, status=status.HTTP_400_BAD_REQUEST)
-    
+
     serializer = TravelSessionCreateSerializer(data=request.data)
     if not serializer.is_valid():
         return Response({
             'success': False,
             'errors': serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
-    
+
     # Get parent if provided
     parent_id = request.data.get('parent_id')
     parent = None
@@ -73,7 +73,7 @@ def session_start(request):
                 'success': False,
                 'message': 'Parent not found'
             }, status=status.HTTP_404_NOT_FOUND)
-    
+
     # Create session with start location from request
     session = TravelSession.objects.create(
         student=request.user,
@@ -85,7 +85,7 @@ def session_start(request):
         status='ACTIVE',
         creation_mode='MANUAL'  # Explicitly set to MANUAL for manual start
     )
-    
+
     response_serializer = TravelSessionSerializer(session)
     return Response({
         'session_id': str(session.id),
@@ -104,28 +104,36 @@ def session_location_update(request, session_id):
     Auth: must be the session's student
     """
     session = get_object_or_404(TravelSession, id=session_id)
-    
+
     # Check permission
     if session.student != request.user:
         return Response({
             'success': False,
             'message': 'Only the session student can update location'
         }, status=status.HTTP_403_FORBIDDEN)
-    
+
     # Check if session is active
     if session.status != 'ACTIVE':
         return Response({
             'success': False,
             'message': 'Cannot update location on inactive session'
         }, status=status.HTTP_400_BAD_REQUEST)
-    
+
+    # Phase 6: Privacy check - reject location updates when sharing is paused
+    if request.user.location_sharing_paused:
+        return Response({
+            'success': False,
+            'message': 'Location sharing is paused',
+            'code': 'LOCATION_SHARING_PAUSED'
+        }, status=status.HTTP_400_BAD_REQUEST)
+
     serializer = LocationUpdateSerializer(data=request.data)
     if not serializer.is_valid():
         return Response({
             'success': False,
             'errors': serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
-    
+
     # Phase 4: Lazy cleanup for stale automatic sessions (fallback safety net)
     from .utils import is_automatic_session_stale
     stale_sessions = TravelSession.objects.filter(
@@ -140,7 +148,7 @@ def session_location_update(request, session_id):
             stale_session.ended_at = server_time
             stale_session.ended_reason = 'TIMEOUT'
             stale_session.save()
-    
+
     # Use transaction to update session and add history atomically
     with transaction.atomic():
         # Update current location on session
@@ -148,7 +156,7 @@ def session_location_update(request, session_id):
         session.current_longitude = serializer.validated_data['longitude']
         session.last_update_at = timezone.now()
         session.save()
-        
+
         # Add to history
         LocationHistory.objects.create(
             session=session,
@@ -156,7 +164,7 @@ def session_location_update(request, session_id):
             longitude=serializer.validated_data['longitude'],
             accuracy_meters=serializer.validated_data.get('accuracy_meters')
         )
-    
+
     return Response({
         'current_latitude': float(session.current_latitude),
         'current_longitude': float(session.current_longitude),
@@ -172,25 +180,25 @@ def session_end(request, session_id):
     Auth: must be the session's student
     """
     session = get_object_or_404(TravelSession, id=session_id)
-    
+
     # Check permission
     if session.student != request.user:
         return Response({
             'success': False,
             'message': 'Only the session student can end the session'
         }, status=status.HTTP_403_FORBIDDEN)
-    
+
     if session.status != 'ACTIVE':
         return Response({
             'success': False,
             'message': 'Session is not active'
         }, status=status.HTTP_400_BAD_REQUEST)
-    
+
     session.status = 'ENDED'
     session.ended_at = timezone.now()
     session.save()
     finalize_session_summary(session, force=True)
-    
+
     return Response({
         'session_id': str(session.id),
         'status': session.status,
@@ -206,13 +214,13 @@ def session_detail(request, session_id):
     Auth: student or linked parent
     """
     session = get_object_or_404(TravelSession, id=session_id)
-    
+
     print(f"[session_detail] request.user.id: {request.user.id}")
     print(f"[session_detail] request.user.role: {request.user.role}")
     print(f"[session_detail] session.id: {session.id}")
     print(f"[session_detail] session.student.id: {session.student.id}")
     print(f"[session_detail] session.parent: {session.parent}")
-    
+
     # Check permission
     if session.student != request.user:
         # Check if user is a linked parent
@@ -222,7 +230,7 @@ def session_detail(request, session_id):
             ).values_list('parent_id', flat=True))
             print(f"[session_detail] Linked parent IDs: {linked_parents}")
             print(f"[session_detail] Checking if parent {request.user.id} is linked")
-            
+
             if not StudentParentLink.objects.filter(
                 student=session.student,
                 parent=request.user
@@ -241,10 +249,10 @@ def session_detail(request, session_id):
             }, status=status.HTTP_403_FORBIDDEN)
     else:
         print(f"[session_detail] GRANTED: User is the student")
-    
+
     # Auto-expire if stale
     mark_session_expired(session)
-    
+
     serializer = TravelSessionSerializer(session)
     return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -256,18 +264,18 @@ def session_history(request, session_id):
     GET: Get location history for a session
     Query param: since (timestamp) for incremental fetches
     Auth: student or linked parent
-    
+
     Response format: Always returns array of {latitude, longitude, timestamp}
     If 'since' is invalid or missing, returns last 30 minutes of data
     """
     session = get_object_or_404(TravelSession, id=session_id)
-    
+
     print(f"[session_history] request.user.id: {request.user.id}")
     print(f"[session_history] request.user.role: {request.user.role}")
     print(f"[session_history] session.id: {session.id}")
     print(f"[session_history] session.student.id: {session.student.id}")
     print(f"[session_history] session.parent: {session.parent}")
-    
+
     # Check permission
     if session.student != request.user:
         # Check if user is a linked parent
@@ -277,7 +285,7 @@ def session_history(request, session_id):
             ).values_list('parent_id', flat=True))
             print(f"[session_history] Linked parent IDs: {linked_parents}")
             print(f"[session_history] Checking if parent {request.user.id} is linked")
-            
+
             if not StudentParentLink.objects.filter(
                 student=session.student,
                 parent=request.user
@@ -296,11 +304,11 @@ def session_history(request, session_id):
             }, status=status.HTTP_403_FORBIDDEN)
     else:
         print(f"[session_history] GRANTED: User is the student")
-    
+
     # Filter by since parameter if provided
     since = request.query_params.get('since')
     queryset = session.history.all()
-    
+
     if since:
         try:
             since_dt = timezone.datetime.fromisoformat(since)
@@ -314,7 +322,7 @@ def session_history(request, session_id):
         # No 'since' parameter - return last 30 minutes of data
         thirty_minutes_ago = timezone.now() - timezone.timedelta(minutes=30)
         queryset = queryset.filter(recorded_at__gte=thirty_minutes_ago)
-    
+
     serializer = LocationHistorySerializer(queryset, many=True)
     return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -328,13 +336,13 @@ def session_distance(request, session_id):
     Auth: student or linked parent
     """
     session = get_object_or_404(TravelSession, id=session_id)
-    
+
     print(f"[session_distance] request.user.id: {request.user.id}")
     print(f"[session_distance] request.user.role: {request.user.role}")
     print(f"[session_distance] session.id: {session.id}")
     print(f"[session_distance] session.student.id: {session.student.id}")
     print(f"[session_distance] session.parent: {session.parent}")
-    
+
     # Check permission
     if session.student != request.user:
         # Check if user is a linked parent
@@ -344,7 +352,7 @@ def session_distance(request, session_id):
             ).values_list('parent_id', flat=True))
             print(f"[session_distance] Linked parent IDs: {linked_parents}")
             print(f"[session_distance] Checking if parent {request.user.id} is linked")
-            
+
             if not StudentParentLink.objects.filter(
                 student=session.student,
                 parent=request.user
@@ -363,20 +371,20 @@ def session_distance(request, session_id):
             }, status=status.HTTP_403_FORBIDDEN)
     else:
         print(f"[session_distance] GRANTED: User is the student")
-    
+
     # Auto-expire if stale
     mark_session_expired(session)
-    
+
     if not session.current_latitude or not session.current_longitude:
         return Response({
             'success': False,
             'message': 'No current location available'
         }, status=status.HTTP_400_BAD_REQUEST)
-    
+
     # Get parent location from query params or use parent's last known location
     parent_lat = request.query_params.get('parent_latitude')
     parent_lon = request.query_params.get('parent_longitude')
-    
+
     if parent_lat and parent_lon:
         try:
             parent_lat = float(parent_lat)
@@ -391,7 +399,7 @@ def session_distance(request, session_id):
             'success': False,
             'message': 'Parent location coordinates required'
         }, status=status.HTTP_400_BAD_REQUEST)
-    
+
     # Calculate distance
     distance_km = haversine_distance(
         float(session.current_latitude),
@@ -399,7 +407,7 @@ def session_distance(request, session_id):
         parent_lat,
         parent_lon
     )
-    
+
     return Response({
         'distance_km': round(distance_km, 2)
     }, status=status.HTTP_200_OK)
@@ -431,7 +439,7 @@ def completed_sessions(request):
             'success': False,
             'message': 'Access denied'
         }, status=status.HTTP_403_FORBIDDEN)
-    
+
     for session in sessions:
         finalize_session_summary(session)
 
@@ -447,7 +455,7 @@ def session_detail(request, session_id):
     Auth: student or linked parent
     """
     session = get_object_or_404(TravelSession, id=session_id)
-    
+
     # Check permission
     if session.student != request.user:
         if request.user.role == 'PARENT':
@@ -464,7 +472,7 @@ def session_detail(request, session_id):
                 'success': False,
                 'message': 'Access denied'
             }, status=status.HTTP_403_FORBIDDEN)
-    
+
     if session.status in ('ENDED', 'EXPIRED'):
         finalize_session_summary(session)
 

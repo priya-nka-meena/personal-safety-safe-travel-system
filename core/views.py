@@ -163,6 +163,9 @@ def auth_me(request):
     if user.role == 'STUDENT':
         payload['invite_code'] = user.invite_code
         payload['linked_parents_count'] = user.parent_links.count()
+        # Phase 6: Include privacy settings for student dashboard initialization
+        payload['location_sharing_paused'] = user.location_sharing_paused
+        payload['auto_journey_enabled'] = user.auto_journey_enabled
     return Response(payload)
 
 
@@ -547,7 +550,7 @@ def student_location_update(request):
             'message': 'Only students can update location'
         }, status=status.HTTP_403_FORBIDDEN)
 
-    # Privacy check: if location sharing is paused, reject
+    # Phase 6: Privacy check - if location sharing is paused, reject location updates
     if request.user.location_sharing_paused:
         return Response({
             'success': False,
@@ -706,6 +709,21 @@ def student_privacy_settings(request):
     location_sharing_paused = request.data.get('location_sharing_paused')
     auto_journey_enabled = request.data.get('auto_journey_enabled')
 
+    # Handle string boolean values only from form data (not JSON)
+    # JSON requests should send actual boolean types
+    content_type = request.content_type or ''
+    if 'application/json' not in content_type:
+        if isinstance(location_sharing_paused, str):
+            if location_sharing_paused.lower() == 'true':
+                location_sharing_paused = True
+            elif location_sharing_paused.lower() == 'false':
+                location_sharing_paused = False
+        if isinstance(auto_journey_enabled, str):
+            if auto_journey_enabled.lower() == 'true':
+                auto_journey_enabled = True
+            elif auto_journey_enabled.lower() == 'false':
+                auto_journey_enabled = False
+
     # Validate input types
     if location_sharing_paused is not None and not isinstance(location_sharing_paused, bool):
         return Response({
@@ -723,6 +741,7 @@ def student_privacy_settings(request):
     auto_tracking_disabled = False
     if auto_journey_enabled is not None and not auto_journey_enabled and request.user.auto_journey_enabled:
         auto_tracking_disabled = True
+    # Phase 6: End active automatic journey when location sharing is paused (transitioning from False to True)
     if location_sharing_paused is not None and location_sharing_paused and not request.user.location_sharing_paused:
         auto_tracking_disabled = True
 
@@ -1042,6 +1061,9 @@ def parent_monitoring(request):
             'active_journey': active_journey,
             'last_ended_journey': last_ended_journey,
             'current_safe_place': current_safe_place_info,
+
+            # Phase 6: Add location sharing paused status for parent dashboard
+            'location_sharing_paused': student.location_sharing_paused,
         })
 
     # Include parent's home location in response
