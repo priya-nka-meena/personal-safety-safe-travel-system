@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useContext } from "react";
 import { AuthContext } from "../../context/AuthContext";
-import AppNavbar from "../common/AppNavbar";
+import ParentNavbar from "../common/ParentNavbar";
 import SOSAlertCard from "../alerts/SOSAlertCard";
 import LiveMap from "../Map/LiveMap";
 import TravelHistory from "../travel/TravelHistory";
@@ -253,7 +253,7 @@ const ParentDashboard = () => {
 
   return (
     <div className="dashboard-container">
-      <AppNavbar title="Parent Dashboard" subtitle="Monitor linked students in real time" />
+      <ParentNavbar currentView={dashboardView} onViewChange={setDashboardView} />
 
       <div className="container py-4">
         {error && (
@@ -261,38 +261,6 @@ const ParentDashboard = () => {
             <span>{error}</span>
           </div>
         )}
-
-        {/* Dashboard Navigation */}
-        <div className="card shadow-sm border-0 mb-4">
-          <div className="card-body">
-            <div className="btn-group w-100" role="group">
-              <button
-                className={`btn ${dashboardView === 'monitoring' ? 'btn-primary' : 'btn-outline-secondary'}`}
-                onClick={() => setDashboardView('monitoring')}
-              >
-                📡 Live Monitoring
-              </button>
-              <button
-                className={`btn ${dashboardView === 'history' ? 'btn-primary' : 'btn-outline-secondary'}`}
-                onClick={() => setDashboardView('history')}
-              >
-                📜 Travel History
-              </button>
-              <button
-                className={`btn ${dashboardView === 'alerts' ? 'btn-primary' : 'btn-outline-secondary'}`}
-                onClick={() => setDashboardView('alerts')}
-              >
-                🚨 SOS Alerts
-              </button>
-              <button
-                className={`btn ${dashboardView === 'sos-history' ? 'btn-primary' : 'btn-outline-secondary'}`}
-                onClick={() => setDashboardView('sos-history')}
-              >
-                📋 SOS History
-              </button>
-            </div>
-          </div>
-        </div>
 
         {/* Show Home Location section in all views */}
         <div className="card shadow-sm border-0 mb-4">
