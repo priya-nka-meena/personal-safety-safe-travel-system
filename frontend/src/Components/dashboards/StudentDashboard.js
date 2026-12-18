@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef } from "react";
 import AppNavbar from "../common/AppNavbar";
+import StatusBadge from "../common/StatusBadge";
 import {
   startTravelSession,
   stopTravelSession,
-  updateLocation,
+  updateStudentLocation,
   sendSOSAlert,
   cancelSOSAlert,
   getSOSAlerts,
@@ -55,9 +56,15 @@ const StudentDashboard = () => {
   const [privacyLoading, setPrivacyLoading] = useState(false);
   const [privacyError, setPrivacyError] = useState("");
 
+  // Phase 2: Safety status and journey mode state
+  const [zoneState, setZoneState] = useState(null);
+  const [journeyCreationMode, setJourneyCreationMode] = useState(null);
+  const [isAutoTracking, setIsAutoTracking] = useState(false);
+
   const watchIdRef = useRef(null);
   const lastSendRef = useRef(0);
   const travelingRef = useRef(false);
+  const autoTrackingRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -91,28 +98,33 @@ const StudentDashboard = () => {
       return;
     }
 
-    if (watchIdRef.current != null) {
-      navigator.geolocation.clearWatch(watchIdRef.current);
-      watchIdRef.current = null;
+    // Prevent duplicate watchers
+    if (watchIdRef.current !== null) {
+      return;
     }
 
     watchIdRef.current = navigator.geolocation.watchPosition(
       async (position) => {
         const latitude = Number(position.coords.latitude.toFixed(6));
         const longitude = Number(position.coords.longitude.toFixed(6));
+        const accuracyMeters = position.coords.accuracy;
 
         setCurrentLocation({ latitude, longitude });
         setLocationError("");
 
         const now = Date.now();
-        if (!travelingRef.current) return;
+        // Send GPS updates if either manual tracking OR automatic tracking is active
+        if (!travelingRef.current && !autoTrackingRef.current) return;
         if (now - lastSendRef.current < LOCATION_SEND_EVERY_MS) return;
 
         lastSendRef.current = now;
         try {
-          await updateLocation(latitude, longitude);
+          const response = await updateStudentLocation(latitude, longitude, accuracyMeters);
           setLastSentAt(new Date());
           setLocationUpdateError("");
+          if (response.zone_state) {
+            setZoneState(response.zone_state);
+          }
         } catch (e) {
           setLocationUpdateError(formatApiError(e));
         }
@@ -126,6 +138,13 @@ const StudentDashboard = () => {
     );
   };
 
+  const stopLocationTracking = () => {
+    if (watchIdRef.current !== null) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+  };
+
   const resumeActiveSession = async (startedAt) => {
     travelingRef.current = true;
     setIsTraveling(true);
@@ -137,6 +156,71 @@ const StudentDashboard = () => {
     }
     startLocationTracking();
   };
+
+  // Phase 2: Automatic GPS tracking based on privacy settings
+  useEffect(() => {
+    const shouldAutoTrack = autoJourneyEnabled && !locationSharingPaused;
+    autoTrackingRef.current = shouldAutoTrack;
+    setIsAutoTracking(shouldAutoTrack);
+
+    if (shouldAutoTrack) {
+      // Start GPS tracking for automatic journey detection
+      if (watchIdRef.current === null) {
+        try {
+          getCurrentPositionOnce().catch(setFriendlyGeoError);
+          startLocationTracking();
+        } catch (err) {
+          setFriendlyGeoError(err);
+        }
+      }
+    } else {
+      // Stop automatic GPS tracking if no manual session is active
+      if (!travelingRef.current) {
+        stopLocationTracking();
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoJourneyEnabled, locationSharingPaused]);
+
+  // Phase 2: Periodic polling for automatic journey synchronization
+  useEffect(() => {
+    if (!autoJourneyEnabled) return;
+
+    const pollInterval = setInterval(async () => {
+      try {
+        const travel = await getTravelStatus();
+        if (travel?.travel_active) {
+          // Check if this is a new automatic session
+          if (!isTraveling && travel.creation_mode === 'AUTOMATIC') {
+            travelingRef.current = true;
+            setIsTraveling(true);
+            setJourneyCreationMode(travel.creation_mode);
+            setSessionStartedAt(travel.session_started_at ? new Date(travel.session_started_at) : new Date());
+            const loc = travel.latest_location;
+            if (loc) {
+              setCurrentLocation({
+                latitude: loc.latitude,
+                longitude: loc.longitude,
+              });
+              setLastSentAt(new Date(loc.timestamp));
+            }
+          }
+        } else {
+          // Automatic session ended by backend
+          if (isTraveling && journeyCreationMode === 'AUTOMATIC') {
+            travelingRef.current = false;
+            setIsTraveling(false);
+            setJourneyCreationMode(null);
+            setSessionStartedAt(null);
+          }
+        }
+      } catch (err) {
+        // Ignore polling errors
+      }
+    }, 10000); // Poll every 10 seconds
+
+    return () => clearInterval(pollInterval);
+  }, [autoJourneyEnabled, isTraveling, journeyCreationMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -167,6 +251,10 @@ const StudentDashboard = () => {
               longitude: loc.longitude,
             });
             setLastSentAt(new Date(loc.timestamp));
+          }
+          // Phase 2: Capture journey creation mode
+          if (travel.creation_mode) {
+            setJourneyCreationMode(travel.creation_mode);
           }
           await resumeActiveSession(travel.session_started_at);
         }
@@ -413,6 +501,28 @@ const StudentDashboard = () => {
           ? "alert-warning"
           : "alert-info";
 
+  // Phase 2: Determine safety status
+  const getSafetyStatus = () => {
+    if (locationSharingPaused) {
+      return { status: 'paused', label: 'Sharing Paused', icon: '⏸️' };
+    }
+    if (isTraveling) {
+      return { status: 'traveling', label: 'Traveling', icon: '🚗' };
+    }
+    if (zoneState?.zone_status === 'INSIDE') {
+      return { status: 'safe', label: zoneState.safe_place_name || 'Inside Safe Zone', icon: '🏠' };
+    }
+    if (zoneState?.zone_status === 'OUTSIDE') {
+      return { status: 'outside', label: 'Outside Safe Zone', icon: '⚠️' };
+    }
+    if (zoneState?.zone_status === 'UNKNOWN') {
+      return { status: 'unavailable', label: 'Location Unavailable', icon: '❓' };
+    }
+    return { status: 'unavailable', label: 'Location Unavailable', icon: '❓' };
+  };
+
+  const safetyStatus = getSafetyStatus();
+
   return (
     <div className="dashboard-container">
       <AppNavbar
@@ -480,11 +590,33 @@ const StudentDashboard = () => {
               </div>
               <div className="card-body">
                 <p className="mb-2">
+                  <span className="text-muted small d-block">Safety status</span>
+                  <StatusBadge
+                    status={safetyStatus.status}
+                    label={safetyStatus.label}
+                    icon={safetyStatus.icon}
+                  />
+                </p>
+                <p className="mb-2">
+                  <span className="text-muted small d-block">GPS tracking</span>
+                  <span className={`badge ${isAutoTracking ? "bg-info" : "bg-secondary"} fs-6`}>
+                    {isAutoTracking ? "📍 Automatic" : "Off"}
+                  </span>
+                </p>
+                <p className="mb-2">
                   <span className="text-muted small d-block">Travel status</span>
                   <span className={`badge ${isTraveling ? "bg-success" : "bg-secondary"} fs-6`}>
                     {isTraveling ? "ACTIVE" : "INACTIVE"}
                   </span>
                 </p>
+                {isTraveling && journeyCreationMode && (
+                  <p className="mb-2">
+                    <span className="text-muted small d-block">Journey type</span>
+                    <span className={`badge ${journeyCreationMode === 'AUTOMATIC' ? 'bg-info' : 'bg-secondary'}`}>
+                      {journeyCreationMode === 'AUTOMATIC' ? '🔄 Automatic' : '✋ Manual'}
+                    </span>
+                  </p>
+                )}
                 <hr />
                 <div className="row g-2">
                   <div className="col-12">
@@ -523,9 +655,28 @@ const StudentDashboard = () => {
                 <h5 className="mb-0">Travel session</h5>
               </div>
               <div className="card-body d-flex flex-column">
+                {isAutoTracking && (
+                  <div className="mb-3">
+                    <div className="alert alert-info small mb-0">
+                      <strong>Automatic detection enabled:</strong> Journeys start and stop automatically when you exit or enter safe zones. Manual controls below are optional.
+                    </div>
+                  </div>
+                )}
+                {isTraveling && journeyCreationMode && (
+                  <div className="mb-3">
+                    <span className="text-muted small d-block">Journey type</span>
+                    <span className={`badge ${journeyCreationMode === 'AUTOMATIC' ? 'bg-info' : 'bg-secondary'}`}>
+                      {journeyCreationMode === 'AUTOMATIC' ? '🔄 Automatic' : '✋ Manual'}
+                    </span>
+                  </div>
+                )}
                 <p className="text-muted small">
-                  Start a session before you travel. Your position is shared with the server every{" "}
-                  {LOCATION_SEND_EVERY_MS / 1000}s while active.
+                  {isAutoTracking
+                    ? "Automatic journey detection is active. GPS tracking runs continuously. Use manual controls below for optional manual tracking."
+                    : "Start a session before you travel. Your position is shared with the server every " +
+                      (LOCATION_SEND_EVERY_MS / 1000) +
+                      "s while active."
+                  }
                 </p>
                 <div className="d-grid gap-2 mt-auto">
                   <button

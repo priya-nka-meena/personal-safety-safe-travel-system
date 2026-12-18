@@ -7,6 +7,8 @@ import TravelHistory from "../travel/TravelHistory";
 import JourneyDetail from "../travel/JourneyDetail";
 import SOSHistory from "../sos/SOSHistory";
 import LocationName from "../common/LocationName";
+import SafePlaces from "../safeplaces/SafePlaces";
+import StudentLocationMap from "../Map/StudentLocationMap";
 import { useSessionPolling } from "../../hooks/useSessionPolling";
 import {
   getParentMonitoring,
@@ -14,6 +16,7 @@ import {
   linkStudent,
   getParentHomeLocation,
   updateParentHomeLocation,
+  getSafePlaces,
   formatApiError,
 } from "../../services/api";
 import "../Dashboard.css";
@@ -32,7 +35,10 @@ const ParentDashboard = () => {
   const [linkVariant, setLinkVariant] = useState("success");
   const [selectedSessionId, setSelectedSessionId] = useState(null);
   const [selectedJourneyId, setSelectedJourneyId] = useState(null);
-  const [dashboardView, setDashboardView] = useState('monitoring'); // 'monitoring', 'history', 'journey', 'alerts', 'sos-history'
+  const [dashboardView, setDashboardView] = useState('monitoring'); // 'monitoring', 'history', 'journey', 'alerts', 'sos-history', 'safe-places'
+
+  // Safe places cache for monitoring status
+  const [studentSafePlaces, setStudentSafePlaces] = useState({}); // { studentId: [safePlaces] }
 
   // Parent home location state (static reference point)
   const [parentHomeLocation, setParentHomeLocation] = useState(null);
@@ -89,11 +95,38 @@ const ParentDashboard = () => {
     }
   }, []);
 
+  // Load safe places separately (not on every poll)
+  const loadStudentSafePlaces = useCallback(async (studentsList) => {
+    if (!studentsList || studentsList.length === 0) {
+      setStudentSafePlaces({});
+      return;
+    }
+
+    const safePlacesPromises = studentsList.map(s =>
+      getSafePlaces(s.student_id).catch(() => [])
+    );
+    const safePlacesResults = await Promise.all(safePlacesPromises);
+    const safePlacesMap = {};
+    studentsList.forEach((s, i) => {
+      safePlacesMap[s.student_id] = Array.isArray(safePlacesResults[i]) ? safePlacesResults[i] : [];
+    });
+    setStudentSafePlaces(safePlacesMap);
+  }, []);
+
   useEffect(() => {
     loadAll();
     const t = setInterval(loadAll, POLL_MS);
     return () => clearInterval(t);
   }, [loadAll]);
+
+  // Load safe places when students list changes (not on every poll)
+  useEffect(() => {
+    if (students.length > 0) {
+      loadStudentSafePlaces(students);
+    } else {
+      setStudentSafePlaces({});
+    }
+  }, [students, loadStudentSafePlaces]);
 
   const handleLinkStudent = async (e) => {
     e.preventDefault();
@@ -124,6 +157,48 @@ const ParentDashboard = () => {
     } finally {
       setLinkLoading(false);
     }
+  };
+
+  // Helper function to determine GPS availability badge
+  const getGPSAvailabilityBadge = (student) => {
+    if (student.location_sharing_paused) {
+      return { text: 'Sharing Paused', variant: 'warning' };
+    }
+    if (!student.latest_location) {
+      return { text: 'Location Unavailable', variant: 'secondary' };
+    }
+    if (student.location_is_stale) {
+      return { text: 'Location Stale', variant: 'warning' };
+    }
+    return { text: 'Location Available', variant: 'success' };
+  };
+
+  // Helper function to determine safety status
+  const getSafetyStatus = (student) => {
+    const safePlaces = studentSafePlaces[student.student_id] || [];
+    const hasSafePlaces = safePlaces.length > 0;
+
+    if (student.location_sharing_paused) {
+      return 'Location Sharing Paused';
+    }
+    if (!student.latest_location) {
+      return 'Location Unavailable';
+    }
+    if (student.location_status_display) {
+      // If backend provides a display status, use it
+      if (student.location_status === 'unknown' && !hasSafePlaces) {
+        return 'Safe-Zone Monitoring Not Configured';
+      }
+      // If location is stale, show "Last known status"
+      if (student.location_is_stale) {
+        return `Last known status — ${student.location_status_display}`;
+      }
+      return student.location_status_display;
+    }
+    if (student.location_is_stale) {
+      return 'Last known status — Location Stale';
+    }
+    return 'Unknown';
   };
 
   const activeAlerts = alerts.filter((a) => a.status === 'ACTIVE');
@@ -511,78 +586,144 @@ const ParentDashboard = () => {
                   </div>
                 ) : (
                   <div className="row g-4 mb-5">
-                    {students.map((s) => (
-                      <div className="col-12 col-md-6 col-xl-4" key={s.link_id || s.student_id}>
-                        <div className="card shadow-sm h-100 border-0">
-                          <div className="card-header bg-white d-flex justify-content-between align-items-center flex-wrap gap-2">
-                            <span className="fw-semibold">{s.full_name || s.username}</span>
-                            <div className="d-flex gap-1 flex-wrap">
-                              {/* Phase 6: Location sharing status badge */}
-                              <span
-                                className={`badge ${
-                                  s.location_sharing_paused
-                                    ? 'bg-warning'
-                                    : s.location_is_stale || s.location_status === 'location_unavailable'
-                                      ? 'bg-secondary'
-                                      : 'bg-success'
-                                }`}
-                              >
-                                {s.location_sharing_paused
-                                  ? 'Sharing Paused'
-                                  : s.location_is_stale || s.location_status === 'location_unavailable'
-                                    ? 'Location Unavailable'
-                                    : 'Sharing Active'}
-                              </span>
-                              <span
-                                className={`badge ${s.is_online ? "bg-success" : "bg-secondary"}`}
-                              >
-                                {s.is_online ? "Online" : "Offline"}
-                              </span>
-                              <span
-                                className={`badge ${s.travel_active ? "bg-primary" : "bg-light text-dark border"}`}
-                              >
-                                {s.travel_active ? "Traveling" : "Not traveling"}
-                              </span>
+                    {students.map((s) => {
+                      const gpsBadge = getGPSAvailabilityBadge(s);
+                      const safetyStatus = getSafetyStatus(s);
+                      const safePlaces = studentSafePlaces[s.student_id] || [];
+
+                      return (
+                        <div className="col-12 col-md-6 col-xl-4" key={s.link_id || s.student_id}>
+                          <div className="card shadow-sm h-100 border-0">
+                            <div className="card-header bg-white d-flex justify-content-between align-items-start flex-wrap gap-2 pb-2">
+                              <div className="flex-grow-1">
+                                <h6 className="mb-1 fw-semibold">{s.full_name || s.username}</h6>
+                                <small className="text-muted">{s.username}</small>
+                              </div>
+                              <div className="d-flex flex-column gap-1 align-items-end">
+                                {/* GPS Availability Badge */}
+                                <span className={`badge bg-${gpsBadge.variant} small`}>
+                                  {gpsBadge.text}
+                                </span>
+                                {/* Online Status Badge */}
+                                <span className={`badge ${s.is_online ? "bg-success" : "bg-secondary"} small`}>
+                                  {s.is_online ? "Online" : "Offline"}
+                                </span>
+                                {/* Journey Status Badge */}
+                                <span className={`badge ${s.travel_active ? "bg-primary" : "bg-light text-dark border"} small`}>
+                                  {s.travel_active ? "Traveling" : "Not traveling"}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="card-body pt-2">
+                              {/* Geographical Location - Prominent Display */}
+                              {s.latest_location && !s.location_sharing_paused ? (
+                                <div className="mb-3">
+                                  <div className="small text-muted mb-1">Student Location</div>
+                                  <div className="fw-bold fs-5 mb-1">
+                                    <LocationName
+                                      latitude={s.latest_location.latitude}
+                                      longitude={s.latest_location.longitude}
+                                    />
+                                  </div>
+                                  <div className="small text-muted mb-2">
+                                    Last updated {s.last_location_update_at ? new Date(s.last_location_update_at).toLocaleString() : '—'}
+                                  </div>
+                                  {s.location_is_stale && (
+                                    <div className="text-warning small">⚠️ Location data is stale</div>
+                                  )}
+                                </div>
+                              ) : s.location_sharing_paused ? (
+                                <div className="mb-3">
+                                  <div className="small text-muted mb-1">Student Location</div>
+                                  <div className="text-muted">Location Sharing Paused</div>
+                                </div>
+                              ) : (
+                                <div className="mb-3">
+                                  <div className="small text-muted mb-1">Student Location</div>
+                                  <div className="text-muted">
+                                    {s.travel_active
+                                      ? "Waiting for location updates…"
+                                      : "No location data available."}
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Safe-Zone Status - Separate from Location */}
+                              <div className="mb-3">
+                                <div className="small text-muted mb-1">Safety Status</div>
+                                <div className="fw-semibold">{safetyStatus}</div>
+                              </div>
+
+                              {/* Current Safe Place */}
+                              {s.current_safe_place && (
+                                <div className="mb-3">
+                                  <div className="small text-muted mb-1">Current Safe Place</div>
+                                  <div>{s.current_safe_place.name}</div>
+                                </div>
+                              )}
+
+                              {/* Active Journey Info */}
+                              {s.active_journey && (
+                                <div className="mb-3">
+                                  <div className="small text-muted mb-1">Active Journey</div>
+                                  <div className="mb-2">
+                                    <span className={`badge ${s.active_journey.creation_mode === 'AUTOMATIC' ? 'bg-info' : 'bg-primary'} small`}>
+                                      {s.active_journey.creation_mode === 'AUTOMATIC' ? 'Automatic' : 'Manual'}
+                                    </span>
+                                  </div>
+                                  {s.active_journey.start_location_name && s.active_journey.destination_location_name && (
+                                    <div className="small text-muted">
+                                      {s.active_journey.start_location_name} → {s.active_journey.destination_location_name}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              {/* Last Ended Journey */}
+                              {s.last_ended_journey && (
+                                <div className="mb-3">
+                                  <div className="small text-muted mb-1">Last Journey Ended</div>
+                                  <div className="small">
+                                    {s.last_ended_journey.ended_reason || 'Normal'} • {s.last_ended_journey.creation_mode === 'AUTOMATIC' ? 'Automatic' : 'Manual'}
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Mini Map */}
+                              {s.latest_location && !s.location_sharing_paused && (
+                                <StudentLocationMap
+                                  studentLocation={s.latest_location}
+                                  safePlaces={safePlaces}
+                                  height="320px"
+                                  isStale={s.location_is_stale}
+                                  lastUpdated={s.last_location_update_at}
+                                  locationStatus={s.location_status}
+                                  currentSafePlace={s.current_safe_place}
+                                />
+                              )}
+                            </div>
+                            <div className="card-footer bg-white border-0 pt-0">
+                              <div className="d-flex gap-2">
+                                {s.travel_active && (
+                                  <button
+                                    className="btn btn-sm btn-primary flex-grow-1"
+                                    onClick={() => handleSelectSession(s.session_id)}
+                                  >
+                                    🗺️ View Live Map
+                                  </button>
+                                )}
+                                <button
+                                  className="btn btn-sm btn-outline-secondary flex-grow-1"
+                                  onClick={() => setDashboardView('safe-places')}
+                                >
+                                  📍 Manage Safe Places
+                                </button>
+                              </div>
                             </div>
                           </div>
-                          <div className="card-body">
-                            <div className="small text-muted mb-1">Username</div>
-                            <div className="mb-3">{s.username}</div>
-                            {s.latest_location ? (
-                              <>
-                                <div className="small text-muted mb-1">Latest location</div>
-                                <div className="fw-semibold">
-                                  <LocationName
-                                    latitude={s.latest_location.latitude}
-                                    longitude={s.latest_location.longitude}
-                                  />
-                                </div>
-                                <div className="small text-muted mt-2">
-                                  Last updated{" "}
-                                  {new Date(s.latest_location.timestamp).toLocaleString()}
-                                </div>
-                              </>
-                            ) : (
-                              <p className="text-muted small mb-0">
-                                {s.travel_active
-                                  ? "Waiting for location updates…"
-                                  : "No active travel session — location appears when the student starts travel."}
-                              </p>
-                            )}
-                          </div>
-                          {s.travel_active && (
-                            <div className="card-footer bg-white border-0">
-                              <button
-                                className="btn btn-sm btn-primary w-100"
-                                onClick={() => handleSelectSession(s.session_id)}
-                              >
-                                🗺️ View Live Map
-                              </button>
-                            </div>
-                          )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </>
@@ -654,6 +795,10 @@ const ParentDashboard = () => {
 
         {dashboardView === 'sos-history' && (
           <SOSHistory />
+        )}
+
+        {dashboardView === 'safe-places' && (
+          <SafePlaces students={students} onSafePlacesChanged={() => loadStudentSafePlaces(students)} />
         )}
       </div>
     </div>

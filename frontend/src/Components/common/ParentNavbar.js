@@ -21,6 +21,7 @@ const ParentNavbar = ({ currentView, onViewChange }) => {
     { id: 'history', label: 'Travel History', icon: '📜' },
     { id: 'alerts', label: 'SOS Alerts', icon: '🚨' },
     { id: 'sos-history', label: 'SOS History', icon: '📋' },
+    { id: 'safe-places', label: 'Safe Places', icon: '📍' },
   ];
 
   return (

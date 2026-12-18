@@ -203,6 +203,15 @@ export const updateLocation = async (latitude, longitude) => {
   return response.data;
 };
 
+export const updateStudentLocation = async (latitude, longitude, accuracyMeters = null) => {
+  const response = await api.post('/api/student/location/update/', {
+    latitude,
+    longitude,
+    accuracy_meters: accuracyMeters,
+  });
+  return response.data;
+};
+
 //////////////////// SOS ////////////////////
 
 export const sendSOSAlert = async (
@@ -297,6 +306,34 @@ export const updateStudentPrivacySettings = async (locationSharingPaused, autoJo
     location_sharing_paused: locationSharingPaused,
     auto_journey_enabled: autoJourneyEnabled,
   });
+  return response.data;
+};
+
+//////////////////// SAFE PLACES ////////////////////
+
+export const createSafePlace = async (studentId, name, address, radiusMeters = 100) => {
+  const response = await api.post('/api/safe-places/', {
+    student: studentId,
+    name,
+    address,
+    radius_meters: radiusMeters,
+  });
+  return response.data;
+};
+
+export const getSafePlaces = async (studentId = null) => {
+  const params = studentId ? { student_id: studentId } : {};
+  const response = await api.get('/api/safe-places/list/', { params });
+  return response.data;
+};
+
+export const updateSafePlace = async (placeId, data) => {
+  const response = await api.patch(`/api/safe-places/${placeId}/update/`, data);
+  return response.data;
+};
+
+export const deleteSafePlace = async (placeId) => {
+  const response = await api.delete(`/api/safe-places/${placeId}/delete/`);
   return response.data;
 };
 
